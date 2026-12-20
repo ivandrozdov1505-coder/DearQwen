@@ -21,6 +21,5 @@ vulkan: src/q8.inc
 	$(CXX) $(VKFLAGS) -shared src/dearqwen.cpp -o libdearqwen.new.so $(VKLIBS)
 	python3 -c 'import ctypes; ctypes.CDLL("./libdearqwen.new.so").sq_step'
 	mv -f libdearqwen.new.so libdearqwen.so
-src/q8.inc: src/q8.comp
-	glslc -c --target-env=vulkan1.0 -O -mfmt=c $< -o $@.tmp
-	mv -f $@.tmp $@
+src/q8.inc: src/q8.comp build_shader.py
+	python3 build_shader.py $< $@
