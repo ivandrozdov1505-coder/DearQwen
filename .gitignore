@@ -1,0 +1,8 @@
+*.so
+__pycache__/
+*.safetensors
+*.part
+.env
+models/
+.dearqwen/
+tests/math-test
