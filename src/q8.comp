@@ -1,0 +1,24 @@
+#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Weights { uint packedWords[]; };
+layout(set=0,binding=1,std430) readonly buffer Factors { vec2 ab[]; };
+layout(set=0,binding=2,std430) readonly buffer InputVec { vec4 x[]; };
+layout(set=0,binding=3,std430) writeonly buffer OutputVec { float y[]; };
+layout(push_constant) uniform Params {uint words;} pc;
+shared float partial[64];
+void main() {
+    uint r=gl_WorkGroupID.x, lane=gl_LocalInvocationID.x;
+    float sum=0.0;
+    for(uint i=lane;i<pc.words;i+=64u){
+        uint idx=r*pc.words+i;
+        vec4 w=vec4((uvec4(packedWords[idx])>>uvec4(0,8,16,24))&uvec4(255));
+        vec2 p=ab[idx/16u];
+        sum+=dot(w*p.x+vec4(p.y),x[i]);
+    }
+    partial[lane]=sum;
+    for(uint stepSize=32u;stepSize>0u;stepSize>>=1u){
+        barrier();
+        if(lane<stepSize) partial[lane]+=partial[lane+stepSize];
+    }
+    if(lane==0u) y[r]=partial[0];
+}

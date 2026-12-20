@@ -1,4 +1,10 @@
+#ifdef DEARQWEN_VULKAN
+#include "vulkan.hpp"
+#define GPU_NAME "Vulkan"
+#else
 #include "opencl.hpp"
+#define GPU_NAME "OpenCL"
+#endif
 #include <map>
 #include <array>
 #include <limits>
@@ -44,7 +50,7 @@ struct Engine {
                 check(all_of(y.begin(),y.end(),[](float f){return isfinite(f);}),"nonfinite output");
                 return y;
             } catch(const exception& e) {
-                fprintf(stderr,"OpenCL %s: %s, disabling GPU\n",name.c_str(),e.what());
+                fprintf(stderr,GPU_NAME " %s: %s, disabling GPU\n",name.c_str(),e.what());
                 projections.clear();
             }
         }
@@ -323,14 +329,14 @@ struct Engine {
                     if(projections.empty()){
                         double cpu=nn::median([&]{return m.run(x);});
                         double hw=nn::median([&]{return projection->run(x);});
-                        fprintf(stderr,"OpenCL %.1f us vs CPU %.1f us\n",hw,cpu);
+                        fprintf(stderr,GPU_NAME " %.1f us vs CPU %.1f us\n",hw,cpu);
                         if(mode=="auto" && hw>=cpu*.95) break;
                     }
                     projections[name]=move(projection);
                 }
-            } catch(const exception& e){fprintf(stderr,"OpenCL: %s\n",e.what());}
+            } catch(const exception& e){fprintf(stderr,GPU_NAME ": %s\n",e.what());}
             if(projections.empty()) cl.reset();
-            fprintf(stderr,"OpenCL projections: %zu\n",projections.size());
+            fprintf(stderr,GPU_NAME " projections: %zu\n",projections.size());
         }
         for(int type:{3,4}) {
             if(type==3 && !projections.empty()) continue;
