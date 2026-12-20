@@ -1,0 +1,196 @@
+import http.client
+import json
+import random
+import struct
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+import re
+from engine import Engine,primes,Weights,canonical
+from server import Session,Handler,ThreadingHTTPServer,MODEL,provider,address
+from chat import Tokenizer,parse_calls,prompt,byte_alphabet
+from download import verified
+
+def fixture(dir):
+    # Four layers exercise PLE, Gated DeltaNet, GQA, QSA and routed experts.
+    cfg=dict(hidden_size=64,hc_count=4,hc_lowrank=16,num_hidden_layers=4,
+             num_experts_per_tok=2,linear_num_key_heads=4,linear_key_head_dim=16,
+             num_attention_heads=2,num_key_value_heads=1,head_dim=32,
+             eos_token_id=0,vocab_size=128,ngram_vocab_size_base=11)
+    (dir/'config.json').write_text(json.dumps(cfg))
+    rng=random.Random(137)
+    header={}
+    raw=bytearray()
+    def put(k,dims,dtype,data):
+        header['language_model.model.'+k]=dict(dtype=dtype,shape=dims,data_offsets=[len(raw),len(raw)+len(data)])
+        raw.extend(data)
+    def vec(k,n,d=0.01):
+        put(k,[n],'F32',struct.pack('<f',d)*n)
+    def mat(k,m,n,banks=1,bits=0):
+        shape=[banks,m] if banks>1 else [m]
+        if bits:
+            put(k+'.weight',shape+[n*bits//32],'U32',rng.randbytes(banks*m*n*bits//8))
+            for tag,v in [('scales',.05 if bits==2 else .001),('biases',-.075 if bits==2 else -.127)]:
+                put(k+'.'+tag,shape+[n//64],'BF16',struct.pack('<f',v)[2:]*(banks*m*n//64))
+        else:
+            put(k+'.weight',shape+[n],'F32',b''.join(struct.pack('<f',rng.uniform(-.1,.1)) for _ in range(m*n*banks)))
+    def hc(p,last=False):
+        vec(p+'hc_norm.weight',256)
+        mat(p+'input_mix_weight_down',16,256,bits=8)
+        mat(p+'input_mix_weight_up',256,16)
+        if not last:
+            mat(p+'block_inject_weight',4,256)
+    mat('embed_tokens',128,64,bits=8)
+    mat('lm_head',128,64,bits=8)
+    hc('hyper_connection_mixer.',True)
+    p='layers.1.ple.'
+    mat(p+'ple_embedding.ngram_embedding.0',sum(primes(11)),4)
+    for name in ['norm_key','norm_query','norm_conv']:
+        vec(p+name+'.weight',256)
+    mat(p+'key_proj',256,64)
+    mat(p+'value_proj',64,64)
+    vec(p+'conv1d.weight',1024)
+    for i in range(4):
+        base=f'layers.{i}.'
+        hc(base+'attn_hyper_connection.')
+        hc(base+'mlp_hyper_connection.')
+        if i==3:
+            p=base+'self_attn.'
+            for k,v in [('q',128),('k',32),('v',32),('o',64)]:
+                mat(p+k+'_proj',v,64)
+            for k in ('q','k'):
+                vec(p+k+'_norm.weight',32)
+                vec(p+'indexer.'+k+'_layernorm.weight',128)
+            mat(p+'indexer.index_qk_proj',640,64)
+        else:
+            p=base+'linear_attn.'
+            for k,v in [('qkv',256),('z',128),('a',8),('b',8)]:
+                mat(p+'in_proj_'+k,v,64)
+            mat(p+'out_proj',64,128)
+            vec(p+'A_log',8)
+            vec(p+'dt_bias',8)
+            vec(p+'conv1d.weight',1024)
+            vec(p+'norm.weight',16,1)
+        p=base+'mlp.'
+        mat(p+'gate',4,64)
+        mat(p+'shared_expert_gate',1,64)
+        for k in ('gate_proj','up_proj','down_proj'):
+            mat(p+'shared_expert.'+k,64,64,bits=8)
+            mat(p+'switch_mlp.'+k,64,64,banks=4,bits=2)
+    h=json.dumps(header).encode()
+    (dir/'tiny.safetensors').write_bytes(struct.pack('<Q',len(h))+h+raw)
+
+class Core(unittest.TestCase):
+    def test_inference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d=Path(tmp)
+            fixture(d)
+            e=Engine(d,4096,'auto',2,tiny=True)
+            out=[e.step(i) for i in range(12)]
+            self.assertGreater(len(set(out)),2)
+            e.reset()
+            self.assertEqual(out,[e.step(i) for i in range(12)])
+            e.reset()
+            for i in range(11):
+                e.step(i,False)
+            self.assertEqual(out[-1],e.step(11))
+            self.assertRaises(RuntimeError,e.step,128)
+            e.reset()
+            for i in range(2051):
+                e.step(i%128,False)
+            self.assertIn(e.step(3),range(128))  # 513 complete groups, 512 selected.
+            e.close()
+            other=Engine(d,16,'cpu',1,tiny=True)
+            self.assertEqual(out,[other.step(i) for i in range(12)])
+            other.close()
+            with (d/'tiny.safetensors').open('r+b') as f:
+                f.truncate(f.seek(0,2)-7)
+            self.assertRaises(ValueError,Weights,d)
+
+    def test_corruption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f=Path(tmp)/'junk.safetensors'
+            f.write_bytes(b'bad data')
+            self.assertRaises(ValueError,Weights,Path(tmp))
+            self.assertRaises(ValueError,verified,f,8,'0'*64)
+
+    def test_names(self):
+        self.assertEqual(canonical('language_model.model.layers.1.ple.ple_embedding.ngram_embedding.0.weight'),
+                         'layers.1.ple.ngram_embedding.0.weight')
+
+    def test_tokens(self):
+        cfg={'model':{'type':'BPE','vocab':{ch:i for i,ch in byte_alphabet().items()}|{'hi':256},'merges':[['h','i']]},
+             'added_tokens':[{'id':257,'content':'<|im_end|>'}],
+             'pre_tokenizer':{'pretokenizers':[{'type':'Split','pattern':{'Regex':r'\S+|\s+'}}]}}
+        with tempfile.TemporaryDirectory() as tmp,patch.dict('sys.modules',regex=re):
+            f=Path(tmp)/'tokenizer.json'
+            f.write_text(json.dumps(cfg))
+            tok=Tokenizer(f)
+            s='hi привет<|im_end|>'
+            ids=tok.encode(s)
+            self.assertEqual((ids[0],ids[-1]),(256,257))
+            self.assertEqual(b''.join(tok.raw[i] for i in ids).decode(),s)
+
+    def test_tools(self):
+        tools=[{'type':'function','function':{'name':'check','parameters':{'properties':{'n':{'type':'integer'}}}}}]
+        xml='<tool_call>\n<function=check>\n<parameter=n>\n2\n</parameter>\n</function>\n</tool_call>'
+        text,calls=parse_calls(xml,tools)
+        self.assertEqual(text,'')
+        self.assertEqual(json.loads(calls[0]['function']['arguments']),{'n':2})
+        self.assertIn(xml,prompt([{'role':'assistant','tool_calls':calls}],tools))
+        self.assertEqual(parse_calls(xml,[]),(xml,[]))
+
+class Mock:
+    ctx=20
+    stop={0}
+    raw={2:b'ok'}
+    def reset(self):
+        pass
+    def encode(self,text):
+        return [1]
+    def step(self,token,predict=True):
+        return 2 if token==1 else 0
+
+class API(unittest.TestCase):
+    def test_exact_prefix(self):
+        cache=Session(Mock())
+        self.assertEqual(cache.begin([1]),0)
+        cache.push(1)
+        self.assertEqual(cache.begin([1,2]),1)
+        self.assertEqual(cache.prediction,2)
+        cache.push(2,False)
+        self.assertEqual(cache.begin([1,2,3]),0)
+        cache.push(1)
+        self.assertEqual(cache.begin([3]),0)
+
+    def test_config(self):
+        self.assertRaises(ValueError,address,'0.0.0.0')
+        self.assertRaises(ValueError,address,'8.8.8.8')
+        cfg=provider('192.168.10.11',8080,4096)['providers']['dearqwen']
+        self.assertEqual(cfg['settings']['baseURL'],'http://192.168.10.11:8080/v1')
+        self.assertEqual(cfg['env'],['DEARQWEN_KEY'])
+
+    def test_http(self):
+        with ThreadingHTTPServer(('127.0.0.1',0),Handler) as server:
+            server.key='test'
+            server.engine=server.tokenizer=Mock()
+            server.session=Session(server.engine)
+            t=threading.Thread(target=server.serve_forever,daemon=True)
+            t.start()
+            try:
+                def request(stream=False,key='test'):
+                    c=http.client.HTTPConnection(*server.server_address,timeout=4)
+                    msg={'model':MODEL,'messages':[{'role':'user','content':'Hi'}],'stream':stream}
+                    c.request('POST','/v1/chat/completions',json.dumps(msg),{'Authorization':'Bearer '+key})
+                    r=c.getresponse()
+                    return r.status,r.read().decode()
+                self.assertEqual(request(key='wrong')[0],401)
+                self.assertEqual(json.loads(request()[1])['choices'][0]['message']['content'],'ok')
+                s=request(True)[1]
+                self.assertIn('"content":"ok"',s)
+                self.assertTrue(s.endswith('data: [DONE]\n\n'))
+            finally:
+                server.shutdown()
+                t.join()
