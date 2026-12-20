@@ -1,4 +1,4 @@
-#include "nnapi.hpp"
+#include "opencl.hpp"
 #include <map>
 #include <array>
 #include <limits>
@@ -13,6 +13,8 @@ struct Engine {
     vector<Matrix> table;
     vector<State> state;
     V lexical;
+    unique_ptr<gpu::Runtime> cl;
+    map<S,unique_ptr<gpu::Projection>> projections;
     map<S,unique_ptr<nn::Graph>> graphs;
 
     // D hidden, H streams, R mix rank, L layers, K routed, N key heads,
@@ -36,6 +38,16 @@ struct Engine {
     V mv(const S& name,const V& x,int out,int expert=0) {
         auto& m=get(name);
         check(m.rows==out && int(x.size())==m.cols,"projection: "+name);
+        if(auto it=projections.find(name);it!=projections.end()){
+            try {
+                auto y=it->second->run(x);
+                check(all_of(y.begin(),y.end(),[](float f){return isfinite(f);}),"nonfinite output");
+                return y;
+            } catch(const exception& e) {
+                fprintf(stderr,"OpenCL %s: %s, disabling GPU\n",name.c_str(),e.what());
+                projections.clear();
+            }
+        }
         if(auto it=graphs.find(name);it!=graphs.end()) {
             try {
                 auto y=it->second->run(x);
@@ -294,7 +306,34 @@ struct Engine {
         cpuThreads=chosen;
         omp_set_num_threads(chosen);
         fprintf(stderr,"CPU selected: %d threads\n",chosen);
+        projections.clear();
+        if(mode!="cpu" && mode!="npu"){
+            try {
+                cl=make_unique<gpu::Runtime>();cl->init();
+                size_t used=0;
+                for(int i=0;i<L;++i){
+                    S name="layers."+to_string(i)+(i%4==3?".self_attn.q_proj":".linear_attn.in_proj_qkv");
+                    auto& m=get(name);
+                    if(m.bits!=8 || m.cols!=D) continue;
+                    used+=size_t(m.rows)*m.cols+m.scale.count*8;
+                    if(used>80ull*1024*1024) break;
+                    auto projection=make_unique<gpu::Projection>(*cl);
+                    projection->build(m);
+                    check(nn::accurate(m.run(x),projection->run(x)),"GPU validation failed");
+                    if(projections.empty()){
+                        double cpu=nn::median([&]{return m.run(x);});
+                        double hw=nn::median([&]{return projection->run(x);});
+                        fprintf(stderr,"OpenCL %.1f us vs CPU %.1f us\n",hw,cpu);
+                        if(mode=="auto" && hw>=cpu*.95) break;
+                    }
+                    projections[name]=move(projection);
+                }
+            } catch(const exception& e){fprintf(stderr,"OpenCL: %s\n",e.what());}
+            if(projections.empty()) cl.reset();
+            fprintf(stderr,"OpenCL projections: %zu\n",projections.size());
+        }
         for(int type:{3,4}) {
+            if(type==3 && !projections.empty()) continue;
             S label=type==3?"gpu":"npu";
             if(mode!="auto" && mode!="hybrid" && mode!=label) continue;
             try {
@@ -323,7 +362,7 @@ struct Engine {
                 }
             } catch(const exception& e) {fprintf(stderr,"%s: %s\n",label.c_str(),e.what());}
         }
-        fprintf(stderr,"Offloaded projections: %zu\n",graphs.size());
+        fprintf(stderr,"Offloaded projections: %zu\n",graphs.size()+projections.size());
     }
 };
 
