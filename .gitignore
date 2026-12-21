@@ -9,3 +9,10 @@ tests/math-test
 tests/check_vk
 src/q8.inc
 src/q8.inc.tmp
+src/shaders_spv.inc
+src/cpu_i8mm.o
+*.dll
+*.lib
+*.exp
+*.obj
+*.exe

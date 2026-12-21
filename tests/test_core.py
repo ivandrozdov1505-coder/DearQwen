@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 import re
-from engine import Engine,primes,Weights,canonical
+from engine import Engine, primes, Weights, canonical, parse_model_spec
 from server import Session,Handler,ThreadingHTTPServer,MODEL,provider,address
 from chat import Tokenizer,parse_calls,prompt,byte_alphabet
 from download import verified
@@ -105,9 +105,39 @@ class Core(unittest.TestCase):
             other=Engine(d,16,'cpu',1,tiny=True)
             self.assertEqual(out,[other.step(i) for i in range(12)])
             other.close()
+            # Test batched prefill parity vs sequential step across all 4 layers (PLE, DeltaNet, GQA, MoE)
+            pf=Engine(d,4096,'cpu',2,tiny=True)
+            for seq_len in (1,3,4,7,12):
+                pf.reset()
+                pred=pf.prefill(list(range(seq_len)),True)
+                self.assertEqual(pred,out[seq_len-1],f'prefill mismatch at len={seq_len}')
+            # Test QSA boundary with batched prefill (>2048 tokens)
+            pf.reset()
+            pf.prefill([i%128 for i in range(2051)],False)
+            self.assertIn(pf.step(3),range(128))
+            # Test sampling determinism & stats JSON
+            pf.reset()
+            a1=pf.prefill([1,2,3],True,temperature=0.8,top_k=16,top_p=0.9,seed=42)
+            pf.reset()
+            a2=pf.prefill([1,2,3],True,temperature=0.8,top_k=16,top_p=0.9,seed=42)
+            self.assertEqual(a1,a2)
+            st=pf.stats()
+            self.assertIn('backend',st)
+            self.assertIn('cpu_isa',st)
+            self.assertIn('ple_cache_hits',st)
+            pf.close()
             with (d/'tiny.safetensors').open('r+b') as f:
                 f.truncate(f.seek(0,2)-7)
             self.assertRaises(ValueError,Weights,d)
+
+    def test_extensible_spec(self):
+        ink={'model_type':'inkling2_mini','hidden_size':1024,'num_hidden_layers':24,
+             'num_attention_heads':16,'num_key_value_heads':4,'head_dim':64,
+             'vocab_size':64000,'rope_theta':1000000}
+        spec=parse_model_spec(ink)
+        self.assertEqual(spec['dims'][1],1) # hc_count=1 default
+        self.assertEqual(spec['ple_layer_ids'],[])
+        self.assertEqual(spec['rot'],64)
 
     def test_corruption(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -164,6 +194,11 @@ class API(unittest.TestCase):
         self.assertEqual(cache.begin([1,2,3]),0)
         cache.push(1)
         self.assertEqual(cache.begin([3]),0)
+        # Batched push_many
+        cache.begin([])
+        val=cache.push_many([1,2],True)
+        self.assertEqual(cache.ids,[1,2])
+        self.assertEqual(cache.prediction,val)
 
     def test_config(self):
         self.assertRaises(ValueError,address,'0.0.0.0')
@@ -180,17 +215,28 @@ class API(unittest.TestCase):
             t=threading.Thread(target=server.serve_forever,daemon=True)
             t.start()
             try:
-                def request(stream=False,key='test'):
+                def request(stream=False,key='test',model=MODEL,extra=None):
                     c=http.client.HTTPConnection(*server.server_address,timeout=4)
-                    msg={'model':MODEL,'messages':[{'role':'user','content':'Hi'}],'stream':stream}
+                    msg={'model':model,'messages':[{'role':'user','content':'Hi'}],'stream':stream}
+                    if extra:
+                        msg.update(extra)
                     c.request('POST','/v1/chat/completions',json.dumps(msg),{'Authorization':'Bearer '+key})
                     r=c.getresponse()
                     return r.status,r.read().decode()
                 self.assertEqual(request(key='wrong')[0],401)
                 self.assertEqual(json.loads(request()[1])['choices'][0]['message']['content'],'ok')
-                s=request(True)[1]
+                # Model alias accepted for OpenCode
+                self.assertEqual(request(model='dearqwen/'+MODEL)[0],200)
+                s=request(True,extra={'stream_options':{'include_usage':True}})[1]
                 self.assertIn('"content":"ok"',s)
+                self.assertIn('"usage":',s)
                 self.assertTrue(s.endswith('data: [DONE]\n\n'))
+                # /health endpoint
+                c=http.client.HTTPConnection(*server.server_address,timeout=4)
+                c.request('GET','/health',headers={'Authorization':'Bearer test'})
+                r=c.getresponse()
+                self.assertEqual(r.status,200)
+                self.assertEqual(json.loads(r.read())['status'],'ok')
             finally:
                 server.shutdown()
                 t.join()
