@@ -36,7 +36,7 @@ using namespace std;
 
 // Fixed-capacity LRU cache for unpacked PLE embedding rows (keeps cold PLE on storage).
 struct PleCache {
-    size_t capacity = 4096;
+    size_t capacity = 32768;
     size_t row_dim = 0;
     list<uint64_t> lru;
     unordered_map<uint64_t, pair<V, list<uint64_t>::iterator>> map;
@@ -55,6 +55,48 @@ struct PleCache {
             map.erase(victim);
         }
     }
+
+#if defined(__linux__)
+    static void advise_row(uint64_t global_idx, const vector<Matrix>& tables) {
+        uint64_t idx = global_idx;
+        for (const auto& m : tables) {
+            if (idx >= uint64_t(m.rows)) {
+                idx -= m.rows;
+                continue;
+            }
+            if (!m.bits) {
+                const size_t eb = (m.weights.type < 2) ? 2 : 4;
+                const size_t row_bytes = size_t(m.cols) * eb;
+                const size_t off = size_t(idx) * row_bytes;
+                const size_t total = m.weights.count * eb;
+                if (m.weights.p && row_bytes > 0 && off <= total && row_bytes <= total - off) {
+                    sysmon::advise_willneed(m.weights.p + off, row_bytes);
+                }
+            } else {
+                const size_t row_bytes = size_t(m.cols) * size_t(m.bits) / 8;
+                const size_t w_eb = (m.weights.type < 2) ? 2 : 4;
+                const size_t off = size_t(idx) * row_bytes;
+                const size_t total = m.weights.count * w_eb;
+                if (m.weights.p && row_bytes > 0 && off <= total && row_bytes <= total - off) {
+                    sysmon::advise_willneed(m.weights.p + off, row_bytes);
+                }
+                if (m.cols >= 64 && (m.cols % 64 == 0)) {
+                    const size_t g_row = size_t(m.cols) / 64;
+                    const size_t g_off = size_t(idx) * g_row;
+                    if (m.scale.p && g_off <= m.scale.count && g_row <= m.scale.count - g_off) {
+                        const size_t eb = (m.scale.type < 2) ? 2 : 4;
+                        sysmon::advise_willneed(m.scale.p + g_off * eb, g_row * eb);
+                    }
+                    if (m.bias.p && g_off <= m.bias.count && g_row <= m.bias.count - g_off) {
+                        const size_t eb = (m.bias.type < 2) ? 2 : 4;
+                        sysmon::advise_willneed(m.bias.p + g_off * eb, g_row * eb);
+                    }
+                }
+            }
+            break;
+        }
+    }
+#endif
 
     void fetch(uint64_t global_idx, const vector<Matrix>& tables, float* dst) {
         check(row_dim > 0, "PLE row_dim not initialized");
@@ -92,13 +134,16 @@ struct PleCache {
         } else if (!map.empty()) {
             clear();
         }
-        // Periodically hint the OS kernel to drop cold PLE page-cache pages.
+        // Periodically hint the OS kernel to drop cold PLE page-cache pages only under RAM pressure.
         if (++reads_since_advise >= 16384) {
             reads_since_advise = 0;
-            for (const auto& m : tables) {
-                size_t bytes = m.bits ? (size_t(m.rows) * size_t(m.cols) * size_t(m.bits) / 8)
-                                      : (size_t(m.rows) * size_t(m.cols) * (m.weights.type < 2 ? 2 : 4));
-                sysmon::advise_dontneed(m.weights.p, bytes);
+            auto sys = sysmon::read_stats();
+            if (sys.mem_avail_mb > 0 && sys.mem_avail_mb < 3072) {
+                for (const auto& m : tables) {
+                    size_t bytes = m.bits ? (size_t(m.rows) * size_t(m.cols) * size_t(m.bits) / 8)
+                                          : (size_t(m.rows) * size_t(m.cols) * (m.weights.type < 2 ? 2 : 4));
+                    sysmon::advise_dontneed(m.weights.p, bytes);
+                }
             }
         }
     }
@@ -334,6 +379,7 @@ struct Engine {
     int cpuThreads = 1;
     int prefillChunk = 64;
     bool use_fast_sdot = true;
+    bool moe_2wave = false;
     bool gpu_failed = false;
 
     map<S, Matrix> tensors;
@@ -359,6 +405,8 @@ struct Engine {
     V s_qkv, s_za, s_a, s_b, s_y, s_diff;
     V s_attn_q, s_attn_k, s_attn_v, s_attn_y, s_idx_proj;
     V s_router, s_sh_out, s_exp_g, s_exp_u, s_exp_y, s_exp_outs;
+    V s_moe_g, s_moe_u;
+    vector<QuantizedVec> s_moe_qv;
     V s_conv_tmp;
     vector<int> s_order, s_cpu_exp;
     V s_weights, s_cpu_w;
@@ -368,6 +416,7 @@ struct Engine {
     V s_ple_emb, s_ple_key, s_ple_val, s_ple_add, s_ple_norm;
     QuantizedVec qv_scratch;
     QuantizedVec qv_scratch_down;
+    QuantizedVec qv_hc_up;
 
     // Backend state
     unique_ptr<gpu::Runtime> gpu_rt;
@@ -417,6 +466,9 @@ struct Engine {
         }
         if (dq_getenv("DEARQWEN_EXACT_CPU") == "1") {
             use_fast_sdot = false;
+        }
+        if (dq_getenv("DEARQWEN_MOE_2WAVE") == "1") {
+            moe_2wave = true;
         }
         if (string cenv = dq_getenv("DEARQWEN_PREFILL_CHUNK"); !cenv.empty()) {
             int cv = std::atoi(cenv.c_str());
@@ -499,7 +551,49 @@ struct Engine {
         s_ple_norm.resize(H * D);
         s_sh_out.resize(D);
         s_exp_y.resize(D);
+        if (K > 0) {
+            for (int i = 0; i < L; ++i) {
+                if (layer_is_moe[i]) {
+                    const int ew = get("layers." + to_string(i) + ".mlp.switch_mlp.gate_proj").rows;
+                    const size_t n_slots = size_t(1 + K);
+                    s_moe_g.resize(n_slots * size_t(ew));
+                    s_moe_u.resize(n_slots * size_t(ew));
+                    s_exp_outs.resize(n_slots * size_t(D));
+                    s_moe_qv.resize(n_slots);
+                    break;
+                }
+            }
+        }
     }
+
+#if defined(__linux__)
+    static void advise_matrix_bank(const Matrix& m, size_t bank) {
+        if (!m.bits || bank >= m.banks) return;
+        const size_t w_bank = size_t(m.rows) * size_t(m.cols) * size_t(m.bits) / 8;
+        if (m.weights.p && w_bank > 0) {
+            const size_t w_eb = (m.weights.type < 2) ? 2 : 4;
+            const size_t w_total = m.weights.count * w_eb;
+            const size_t off = bank * w_bank;
+            if (off <= w_total && w_bank <= w_total - off) {
+                sysmon::advise_willneed(m.weights.p + off, w_bank);
+            }
+        }
+        if (m.cols >= 64 && (m.cols % 64 == 0)) {
+            const size_t groups_per_bank = size_t(m.rows) * (size_t(m.cols) / 64);
+            const size_t g_off = bank * groups_per_bank;
+            if (groups_per_bank > 0) {
+                if (m.scale.p && g_off <= m.scale.count && groups_per_bank <= m.scale.count - g_off) {
+                    const size_t eb = (m.scale.type < 2) ? 2 : 4;
+                    sysmon::advise_willneed(m.scale.p + g_off * eb, groups_per_bank * eb);
+                }
+                if (m.bias.p && g_off <= m.bias.count && groups_per_bank <= m.bias.count - g_off) {
+                    const size_t eb = (m.bias.type < 2) ? 2 : 4;
+                    sysmon::advise_willneed(m.bias.p + g_off * eb, groups_per_bank * eb);
+                }
+            }
+        }
+    }
+#endif
 
     const Matrix& get(const S& name) const {
         auto it = tensors.find(name);
@@ -710,8 +804,10 @@ struct Engine {
             }
         }
 #endif
+        const float inv_h = 1.f / float(H);
         if (!hc_done) {
             const auto& m_down = get(p + "input_mix_weight_down");
+            const auto& m_up = get(p + "input_mix_weight_up");
             bool pq_u = false;
             if (use_fast_sdot && cpu_features().dotprod && m_down.bits && (HD % 64 == 0)) {
                 bool need_q2 = (m_down.bits == 2);
@@ -740,10 +836,40 @@ struct Engine {
                 }
             }
             for (int i = 0; i < R; ++i) s_z[i] = silu(s_z[i] / H);
+            const bool can_fuse_up =
+                use_fast_sdot && cpu_features().dotprod &&
+#ifdef DEARQWEN_VULKAN
+                !(!gpu_failed && gpu_rt && vk_mats.count(p + "input_mix_weight_up")) &&
+#else
+                !(!gpu_failed && projections.count(p + "input_mix_weight_up")) &&
+#endif
+                !graphs.count(p + "input_mix_weight_up") &&
+                m_up.bits != 0 && m_up.banks == 1 && m_up.cols == R &&
+                (R % 64 == 0) && m_up.rows == HD && (D % 4 == 0);
+            if (can_fuse_up) {
+                quantize_input(s_z.data(), R, qv_hc_up, m_up.bits == 2);
+                const int nblk = D / 4;
+                const int grain = std::max(1, (nblk + pool.threads() - 1) / pool.threads());
+                pool.parallel_for(nblk, [&](int jb, int je) {
+                    const int j0 = jb * 4, j1 = je * 4;
+                    std::fill_n(out_v + j0, j1 - j0, 0.f);
+                    for (int h_idx = 0; h_idx < H; ++h_idx) {
+                        const size_t row_base = size_t(h_idx) * size_t(D);
+                        const float* u_hp = s_u.data() + row_base;
+                        for (int j = j0; j < j1; j += 4) {
+                            float g4[4];
+                            m_up.product_sdot_4rows(row_base + size_t(j), qv_hc_up, g4);
+                            for (int k = 0; k < 4; ++k) {
+                                out_v[j + k] += fast_sigmoid_f32(g4[k]) * u_hp[j + k] * inv_h;
+                            }
+                        }
+                    }
+                }, grain);
+                return;
+            }
             mv_into(p + "input_mix_weight_up", s_z.data(), s_gate.data(), HD);
         }
         std::fill_n(out_v, D, 0.f);
-        const float inv_h = 1.f / float(H);
         for (int h_idx = 0; h_idx < H; ++h_idx) {
             sigmoid_add_mul(out_v, s_gate.data() + h_idx * D, s_u.data() + h_idx * D, inv_h, D);
         }
@@ -751,9 +877,7 @@ struct Engine {
 
     void combine(float* h, const float* v, const float* inject) const {
         for (int h_idx = 0; h_idx < H; ++h_idx) {
-            float g = inject[h_idx];
-            float* hp = h + h_idx * D;
-            for (int j = 0; j < D; ++j) hp[j] += g * v[j];
+            axpy_f32(h + h_idx * D, inject[h_idx], v, D);
         }
     }
 
@@ -766,10 +890,10 @@ struct Engine {
         // Shift history after reading into local output via reusable temp buffer.
         if (s_conv_tmp.size() < size_t(n)) s_conv_tmp.resize(size_t(n));
         for (int j = 0; j < n; ++j) {
-            float s = w[4 * j + 3] * x[j] + h0[j] * w[4 * j + 0] +
-                      h1[j] * w[4 * j + 1] + h2[j] * w[4 * j + 2];
-            s_conv_tmp[j] = silu(s);
+            s_conv_tmp[j] = w[4 * j + 3] * x[j] + h0[j] * w[4 * j + 0] +
+                            h1[j] * w[4 * j + 1] + h2[j] * w[4 * j + 2];
         }
+        fast_silu_inplace(s_conv_tmp.data(), n);
         size_t shift = history.size() - size_t(n);
         if (shift > 0) std::memmove(history.data(), history.data() + n, shift * sizeof(float));
         std::memcpy(history.data() + shift, x, size_t(n) * sizeof(float));
@@ -779,6 +903,14 @@ struct Engine {
     void ple(const S& p, float* h, const uint64_t* ids) {
         if (!ids || table.empty()) return;
         const int part = D / 16;
+#if defined(__linux__)
+        // Issue concurrent UFS readahead for all missed PLE rows before serial fetches.
+        for (int i = 0; i < 16; ++i) {
+            if (ple_cache.map.find(ids[i]) == ple_cache.map.end()) {
+                PleCache::advise_row(ids[i], table);
+            }
+        }
+#endif
         for (int i = 0; i < 16; ++i) {
             ple_cache.fetch(ids[i], table, s_ple_emb.data() + i * part);
         }
@@ -996,7 +1128,7 @@ struct Engine {
                 }
                 normalize(out, E, wn.data(), 0.f);
                 const float* zp = s_za.data() + head * E;
-                for (int j = 0; j < E; ++j) out[j] *= sigmoid(zp[j]);
+                fast_sigmoid_mul_inplace(out, zp, E);
             }
         }, std::max(1, (2 * N) / pool.threads()));
         prof_add(prof.delta_rec, tr);
@@ -1181,6 +1313,7 @@ struct Engine {
         const auto& mshgate = get(p + "shared_expert_gate");
         const auto& mshg = get(p + "shared_expert.gate_proj");
         const auto& mshu = get(p + "shared_expert.up_proj");
+        const auto& mshd = get(p + "shared_expert.down_proj");
         // Pre-quantize x ONCE for gate, shared_expert_gate, shared_expert.{gate,up}, and all K routed experts!
         bool pq_x = false;
         if (use_fast_sdot && cpu_features().dotprod && (D % 64 == 0)) {
@@ -1211,23 +1344,18 @@ struct Engine {
         prof_add(prof.moe_router, trtr);
 
 #if defined(__linux__)
-        // Kick off async UFS readahead for the selected Q2 experts while shared_expert runs.
-        {
-            const size_t eg_rb = eg.bits ? (size_t(eg.rows) * size_t(eg.cols) * size_t(eg.bits) / 8) : 0;
-            const size_t eu_rb = eu.bits ? (size_t(eu.rows) * size_t(eu.cols) * size_t(eu.bits) / 8) : 0;
-            const size_t ed_rb = ed.bits ? (size_t(ed.rows) * size_t(ed.cols) * size_t(ed.bits) / 8) : 0;
-            for (int i = 0; i < K; ++i) {
-                int eidx = s_order[i];
+        // Kick off async UFS readahead for the selected Q2 experts (weights, scales, and biases).
+        for (int i = 0; i < K; ++i) {
+            int eidx = s_order[i];
 #ifdef DEARQWEN_VULKAN
-                if (!gpu_failed && gpu_rt && gpu_rt->expert_cache.enabled) {
-                    uint64_t key = (uint64_t(layer_idx) << 32) | uint64_t(eidx);
-                    if (gpu_rt->expert_cache_contains(key)) continue;
-                }
-#endif
-                if (eg_rb && eidx < int(eg.banks)) sysmon::advise_willneed(eg.weights.p + size_t(eidx) * eg_rb, eg_rb);
-                if (eu_rb && eidx < int(eu.banks)) sysmon::advise_willneed(eu.weights.p + size_t(eidx) * eu_rb, eu_rb);
-                if (ed_rb && eidx < int(ed.banks)) sysmon::advise_willneed(ed.weights.p + size_t(eidx) * ed_rb, ed_rb);
+            if (!gpu_failed && gpu_rt && gpu_rt->expert_cache.enabled) {
+                uint64_t key = (uint64_t(layer_idx) << 32) | uint64_t(eidx);
+                if (gpu_rt->expert_cache_contains(key)) continue;
             }
+#endif
+            advise_matrix_bank(eg, size_t(eidx));
+            advise_matrix_bank(eu, size_t(eidx));
+            advise_matrix_bank(ed, size_t(eidx));
         }
 #endif
 
@@ -1253,6 +1381,124 @@ struct Engine {
             }
         }
 #endif
+        bool any_gpu_exp_hit = false;
+#ifdef DEARQWEN_VULKAN
+        if (!gpu_failed && gpu_rt && gpu_rt->expert_cache.enabled) {
+            for (int i = 0; i < K; ++i) {
+                uint64_t key = (uint64_t(layer_idx) << 32) | uint64_t(s_order[i]);
+                if (gpu_rt->expert_cache_contains(key)) {
+                    any_gpu_exp_hit = true;
+                    break;
+                }
+            }
+        }
+#endif
+        const int ew = eg.rows;
+        bool all_banks_ok = (K > 0 && mshg.banks == 1 && mshu.banks == 1 && mshd.banks == 1);
+        if (all_banks_ok) {
+            for (int i = 0; i < K; ++i) {
+                int eidx = s_order[i];
+                if (eidx < 0 || eidx >= int(eg.banks) || eidx >= int(eu.banks) || eidx >= int(ed.banks)) {
+                    all_banks_ok = false;
+                    break;
+                }
+            }
+        }
+        const bool can_fused_2wave =
+            moe_2wave && !sh_async && !any_gpu_exp_hit && all_banks_ok && pool.threads() > 1 && pq_x &&
+            use_fast_sdot && cpu_features().dotprod &&
+            !graphs.count(p + "shared_expert.gate_proj") &&
+            !graphs.count(p + "shared_expert.up_proj") &&
+            !graphs.count(p + "shared_expert.down_proj") &&
+            eg.bits && eu.bits && ed.bits &&
+            mshg.bits && mshu.bits && mshd.bits &&
+            eu.rows == ew && mshg.rows == ew && mshu.rows == ew &&
+            ed.rows == D && mshd.rows == D &&
+            eg.cols == D && eu.cols == D && mshg.cols == D && mshu.cols == D &&
+            ed.cols == ew && mshd.cols == ew &&
+            (ew % 64 == 0) &&
+            qv_scratch.cols == D &&
+            ((eg.bits != 2 && eu.bits != 2 && mshg.bits != 2 && mshu.bits != 2) || qv_scratch.has_q2);
+        if (can_fused_2wave) {
+            const int n_slots = 1 + K;
+            if (s_moe_g.size() < size_t(n_slots) * size_t(ew)) s_moe_g.resize(size_t(n_slots) * size_t(ew));
+            if (s_moe_u.size() < size_t(n_slots) * size_t(ew)) s_moe_u.resize(size_t(n_slots) * size_t(ew));
+            if (s_exp_outs.size() < size_t(n_slots) * size_t(D)) s_exp_outs.resize(size_t(n_slots) * size_t(D));
+            if (s_moe_qv.size() < size_t(n_slots)) s_moe_qv.resize(size_t(n_slots));
+
+            const int e_splits = (ew >= 8) ? 2 : 1;
+            const int e_mid = (ew >= 8) ? ((ew / 2) & ~3) : ew;
+            const int n_tasks_1 = n_slots * e_splits;
+            pool.parallel_for(n_tasks_1, [&](int tb, int te) {
+                for (int t = tb; t < te; ++t) {
+                    const int s = (e_splits == 2) ? (t >> 1) : t;
+                    const int half = (e_splits == 2) ? (t & 1) : 0;
+                    const int r0 = half ? e_mid : 0;
+                    const int r1 = half ? ew : e_mid;
+                    const Matrix& gm = (s == 0) ? mshg : eg;
+                    const Matrix& um = (s == 0) ? mshu : eu;
+                    const size_t bank = (s == 0) ? 0 : size_t(s_order[s - 1]);
+                    float* g_ptr = s_moe_g.data() + size_t(s) * size_t(ew);
+                    float* u_ptr = s_moe_u.data() + size_t(s) * size_t(ew);
+                    gm.run_sdot_range(qv_scratch, g_ptr, bank, r0, r1);
+                    um.run_sdot_range(qv_scratch, u_ptr, bank, r0, r1);
+                    fast_silu_mul_inplace(g_ptr + r0, u_ptr + r0, r1 - r0);
+                }
+            }, 1);
+
+            pool.parallel_for(n_slots, [&](int sb, int se) {
+                for (int s = sb; s < se; ++s) {
+                    const bool slot_q2 = (s == 0) ? (mshd.bits == 2) : (ed.bits == 2);
+                    quantize_input(s_moe_g.data() + size_t(s) * size_t(ew), ew, s_moe_qv[s], slot_q2);
+                }
+            }, 1);
+
+            const int d_splits = (D >= 8) ? 2 : 1;
+            const int d_mid = (D >= 8) ? ((D / 2) & ~3) : D;
+            const int n_tasks_2 = n_slots * d_splits;
+            pool.parallel_for(n_tasks_2, [&](int tb, int te) {
+                for (int t = tb; t < te; ++t) {
+                    const int s = (d_splits == 2) ? (t >> 1) : t;
+                    const int half = (d_splits == 2) ? (t & 1) : 0;
+                    const int r0 = half ? d_mid : 0;
+                    const int r1 = half ? D : d_mid;
+                    const Matrix& dm = (s == 0) ? mshd : ed;
+                    const size_t bank = (s == 0) ? 0 : size_t(s_order[s - 1]);
+                    float* y_ptr = s_exp_outs.data() + size_t(s) * size_t(D);
+                    dm.run_sdot_range(s_moe_qv[s], y_ptr, bank, r0, r1);
+                }
+            }, 1);
+
+            std::fill_n(out_d, D, 0.f);
+            axpy_f32(out_d, sh_gate, s_exp_outs.data(), D);
+            for (int i = 0; i < K; ++i) {
+                axpy_f32(out_d, s_weights[i], s_exp_outs.data() + size_t(1 + i) * size_t(D), D);
+            }
+#ifdef DEARQWEN_VULKAN
+            if (!gpu_failed && gpu_rt && gpu_rt->expert_cache.enabled) {
+                for (int i = 0; i < K; ++i) {
+                    if (gpu_failed) break;
+                    int eidx = s_order[i];
+                    uint64_t key = (uint64_t(layer_idx) << 32) | uint64_t(eidx);
+                    if (!gpu_rt->expert_cache_contains(key)) {
+                        try {
+                            gpu_rt->expert_cache_get(key, eg, eu, ed, eidx, false);
+                        } catch (const exception& e) {
+                            fprintf(stderr, "Vulkan expert admit: %s, disabling GPU\n", e.what());
+                            if (gpu_rt) gpu_rt->safe_reset_on_error();
+                            gpu_failed = true;
+                            vk_mats.clear();
+                            gpu_offload_count = 0;
+                            gpu_offload_bytes = 0;
+                            break;
+                        }
+                    }
+                }
+            }
+#endif
+            prof_add(prof.moe_routed, tsh);
+            return;
+        }
         if (!sh_async) {
             expert_cpu(p + "shared_expert.", x, s_sh_out.data(), 0, pq_x);
         }
@@ -1266,8 +1512,7 @@ struct Engine {
             if (n_cpu == 1 || pool.threads() <= 1) {
                 for (int i = 0; i < n_cpu; ++i) {
                     expert_cpu(p + "switch_mlp.", x, s_exp_y.data(), exp_ids[i], pq_x);
-                    float w = exp_ws[i];
-                    for (int j = 0; j < D; ++j) out_d[j] += w * s_exp_y[j];
+                    axpy_f32(out_d, exp_ws[i], s_exp_y.data(), D);
                 }
                 return;
             }
@@ -1288,21 +1533,19 @@ struct Engine {
                     if (use_sdot_exp) {
                         eg.run_sdot_prequant_into(qv_scratch, tl_g.data(), eidx, nullptr);
                         eu.run_sdot_prequant_into(qv_scratch, tl_u.data(), eidx, nullptr);
-                        for (int j = 0; j < ew; ++j) tl_g[j] = silu(tl_g[j]) * tl_u[j];
+                        fast_silu_mul_inplace(tl_g.data(), tl_u.data(), ew);
                         ed.run_sdot_into(tl_g.data(), dst, eidx, nullptr, tl_qv_down, false);
                     } else {
                         eg.run_into(x, tl_g.data(), eidx, nullptr);
                         eu.run_into(x, tl_u.data(), eidx, nullptr);
-                        for (int j = 0; j < ew; ++j) tl_g[j] = silu(tl_g[j]) * tl_u[j];
+                        fast_silu_mul_inplace(tl_g.data(), tl_u.data(), ew);
                         ed.run_into(tl_g.data(), dst, eidx, nullptr);
                     }
                 }
             }, 1);
             // Deterministic sequential reduction across experts.
             for (int i = 0; i < n_cpu; ++i) {
-                const float* src = s_exp_outs.data() + size_t(i) * D;
-                float w = exp_ws[i];
-                for (int j = 0; j < D; ++j) out_d[j] += w * src[j];
+                axpy_f32(out_d, exp_ws[i], s_exp_outs.data() + size_t(i) * D, D);
             }
         };
 #ifdef DEARQWEN_VULKAN
@@ -1388,7 +1631,7 @@ struct Engine {
 #else
         run_cpu_experts(s_order.data(), s_weights.data(), K);
 #endif
-        for (int j = 0; j < D; ++j) out_d[j] += sh_gate * s_sh_out[j];
+        axpy_f32(out_d, sh_gate, s_sh_out.data(), D);
         prof_add(prof.moe_routed, trtd);
     }
 
@@ -2393,6 +2636,28 @@ struct Engine {
         }
         size_t total_offload = graphs.size() + gpu_offload_count;
         fprintf(stderr, "Offloaded projections: %zu\n", total_offload);
+        warm_dense_weights();
+    }
+
+    void warm_dense_weights() {
+#if defined(__linux__)
+        if (active_backend != "cpu") return;
+        if (dq_getenv("DEARQWEN_NO_WARM") == "1") return;
+        auto sys = sysmon::read_stats();
+        if (sys.mem_avail_mb <= 4096) return;
+        for (const auto& [name, m] : tensors) {
+            if (m.bits != 8 || m.banks != 1) continue;
+            bool want = (name == "lm_head") ||
+                        (name.find("linear_attn.") != S::npos) ||
+                        (name.find("self_attn.") != S::npos) ||
+                        (name.find("attn_hyper_connection.") != S::npos) ||
+                        (name.find("mlp_hyper_connection.") != S::npos) ||
+                        (name.find("hyper_connection_mixer.") != S::npos) ||
+                        (name.find("mlp.shared_expert.") != S::npos);
+            if (!want) continue;
+            advise_matrix_bank(m, 0);
+        }
+#endif
     }
 
     S stats_json() const {

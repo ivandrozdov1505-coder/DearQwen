@@ -6,6 +6,7 @@ import json
 import math
 import os
 import secrets
+import statistics
 import sys
 import threading
 import time
@@ -456,6 +457,7 @@ def main():
     parser.add_argument('--vram-mb', type=int, default=0)
     parser.add_argument('--retune', action='store_true')
     parser.add_argument('--prompt-tokens', type=int, default=0)
+    parser.add_argument('--prompt', default='2 + 2 = ?')
     parser.add_argument('--decode-tokens', type=int, default=16)
     args = parser.parse_args()
     if args.decode_tokens < 1:
@@ -476,23 +478,36 @@ def main():
         print(f'First step: {time.monotonic() - t:.2f}s, predicted token {token}', file=sys.stderr)
         engine.reset()
         if args.command == 'bench':
-            ids = tokenizer.encode(prompt([{'role': 'user', 'content': '2 + 2 = ?'}], []))
+            ids = tokenizer.encode(prompt([{'role': 'user', 'content': args.prompt}], []))
             if args.prompt_tokens > len(ids):
                 ids = (ids * ((args.prompt_tokens // len(ids)) + 1))[:args.prompt_tokens]
             start = time.monotonic()
             token = engine.prefill(ids, True)
             elapsed = time.monotonic() - start
-            print(f'Prefill {len(ids)} tokens in {elapsed:.2f}s ({len(ids) / elapsed:.2f} tok/s)')
+            print(f'Prefill {len(ids)} tokens in {elapsed:.2f}s ({len(ids) / max(elapsed, 1e-6):.2f} tok/s)')
             start = time.monotonic()
             answer = []
+            step_times = []
             max_decode = min(args.decode_tokens, max(0, args.ctx - len(ids)))
             for _ in range(max_decode):
                 if token in tokenizer.stop:
                     break
                 answer.append(tokenizer.raw[token])
+                ts = time.monotonic()
                 token = engine.step(token)
+                dt = time.monotonic() - ts
+                if token not in tokenizer.stop and dt > 0.0:
+                    step_times.append(dt)
             elapsed = time.monotonic() - start
             print(f'Decode {len(answer)} tokens in {elapsed:.2f}s ({len(answer) / max(elapsed, 1e-6):.2f} tok/s)')
+            if step_times:
+                tps_samples = [1.0 / dt for dt in step_times]
+                avg_tps = len(step_times) / sum(step_times)
+                med_tps = statistics.median(tps_samples)
+                min_tps = min(tps_samples)
+                print(f'Decode tok/s: avg={avg_tps:.2f}, median={med_tps:.2f}, min={min_tps:.2f} (n={len(step_times)})')
+            else:
+                print('Decode tok/s: avg=0.00, median=0.00, min=0.00 (n=0)')
             print('Answer:', repr(b''.join(answer).decode('utf8', 'replace')))
             print('Stats:', json.dumps(engine.stats(), indent=2))
         if args.command == 'serve':
