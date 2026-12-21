@@ -1,0 +1,140 @@
+#version 450
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Weights { uint packedW[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Factors { uint factorWords[]; };
+layout(set = 0, binding = 2, std430) readonly buffer InputVec { vec4 x[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer OutputVec { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+    uint grid_x;
+    uint w_off;       // in uint units (byte_off / 4)
+    uint f_off;       // in uint units (byte_off / 4)
+    uint x_off;       // in vec4 units (byte_off / 16)
+    uint y_off;       // in float units (byte_off / 4)
+    uint factor_mode; // 0 = packed BF16 (scale lo16, bias hi16), 1 = FP32 pairs
+} pc;
+
+shared float partial[4][64];
+
+float dot_q2_word(uint pw, vec4 x0, vec4 x1, vec4 x2, vec4 x3) {
+    vec4 w0 = vec4(uvec4(pw,        pw >>  2u, pw >>  4u, pw >>  6u) & uvec4(3u));
+    vec4 w1 = vec4(uvec4(pw >>  8u, pw >> 10u, pw >> 12u, pw >> 14u) & uvec4(3u));
+    vec4 w2 = vec4(uvec4(pw >> 16u, pw >> 18u, pw >> 20u, pw >> 22u) & uvec4(3u));
+    vec4 w3 = vec4(uvec4(pw >> 24u, pw >> 26u, pw >> 28u, pw >> 30u) & uvec4(3u));
+    return dot(w0, x0) + dot(w1, x1) + dot(w2, x2) + dot(w3, x3);
+}
+
+void main() {
+    uint base_row = (gl_WorkGroupID.y * pc.grid_x + gl_WorkGroupID.x) * 4u;
+    if (base_row >= pc.rows) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint cols16 = pc.cols >> 4u;     // number of uints (16 Q2 weights) per row
+    uint groups = pc.cols >> 6u;     // number of 64-weight affine groups per row
+    uint fstride = (pc.factor_mode == 0u) ? groups : (groups * 2u);
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    float acc2 = 0.0;
+    float acc3 = 0.0;
+
+    bool has1 = (base_row + 1u) < pc.rows;
+    bool has2 = (base_row + 2u) < pc.rows;
+    bool has3 = (base_row + 3u) < pc.rows;
+
+    uint wbase0 = pc.w_off + base_row * cols16;
+    uint fbase0 = pc.f_off + base_row * fstride;
+
+    for (uint i = lane; i < cols16; i += 64u) {
+        uint xi = pc.x_off + i * 4u;
+        vec4 x0 = x[xi + 0u];
+        vec4 x1 = x[xi + 1u];
+        vec4 x2 = x[xi + 2u];
+        vec4 x3 = x[xi + 3u];
+        vec4 xsumv = (x0 + x1) + (x2 + x3);
+        float sx = (xsumv.x + xsumv.y) + (xsumv.z + xsumv.w);
+        uint g = i >> 2u;
+
+        // Row 0
+        {
+            uint pw = packedW[wbase0 + i];
+            float a, b;
+            if (pc.factor_mode == 0u) {
+                uint fu = factorWords[fbase0 + g];
+                a = uintBitsToFloat(fu << 16u);
+                b = uintBitsToFloat(fu & 0xFFFF0000u);
+            } else {
+                uint fi = fbase0 + g * 2u;
+                a = uintBitsToFloat(factorWords[fi]);
+                b = uintBitsToFloat(factorWords[fi + 1u]);
+            }
+            acc0 += a * dot_q2_word(pw, x0, x1, x2, x3) + b * sx;
+        }
+        if (has1) {
+            uint pw = packedW[wbase0 + cols16 + i];
+            float a, b;
+            if (pc.factor_mode == 0u) {
+                uint fu = factorWords[fbase0 + fstride + g];
+                a = uintBitsToFloat(fu << 16u);
+                b = uintBitsToFloat(fu & 0xFFFF0000u);
+            } else {
+                uint fi = fbase0 + fstride + g * 2u;
+                a = uintBitsToFloat(factorWords[fi]);
+                b = uintBitsToFloat(factorWords[fi + 1u]);
+            }
+            acc1 += a * dot_q2_word(pw, x0, x1, x2, x3) + b * sx;
+        }
+        if (has2) {
+            uint pw = packedW[wbase0 + 2u * cols16 + i];
+            float a, b;
+            if (pc.factor_mode == 0u) {
+                uint fu = factorWords[fbase0 + 2u * fstride + g];
+                a = uintBitsToFloat(fu << 16u);
+                b = uintBitsToFloat(fu & 0xFFFF0000u);
+            } else {
+                uint fi = fbase0 + 2u * fstride + g * 2u;
+                a = uintBitsToFloat(factorWords[fi]);
+                b = uintBitsToFloat(factorWords[fi + 1u]);
+            }
+            acc2 += a * dot_q2_word(pw, x0, x1, x2, x3) + b * sx;
+        }
+        if (has3) {
+            uint pw = packedW[wbase0 + 3u * cols16 + i];
+            float a, b;
+            if (pc.factor_mode == 0u) {
+                uint fu = factorWords[fbase0 + 3u * fstride + g];
+                a = uintBitsToFloat(fu << 16u);
+                b = uintBitsToFloat(fu & 0xFFFF0000u);
+            } else {
+                uint fi = fbase0 + 3u * fstride + g * 2u;
+                a = uintBitsToFloat(factorWords[fi]);
+                b = uintBitsToFloat(factorWords[fi + 1u]);
+            }
+            acc3 += a * dot_q2_word(pw, x0, x1, x2, x3) + b * sx;
+        }
+    }
+
+    partial[0][lane] = acc0;
+    partial[1][lane] = acc1;
+    partial[2][lane] = acc2;
+    partial[3][lane] = acc3;
+
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        barrier();
+        if (lane < s) {
+            partial[0][lane] += partial[0][lane + s];
+            partial[1][lane] += partial[1][lane + s];
+            partial[2][lane] += partial[2][lane + s];
+            partial[3][lane] += partial[3][lane + s];
+        }
+    }
+
+    if (lane == 0u) {
+        y[pc.y_off + base_row + 0u] = partial[0][0];
+        if (has1) y[pc.y_off + base_row + 1u] = partial[1][0];
+        if (has2) y[pc.y_off + base_row + 2u] = partial[2][0];
+        if (has3) y[pc.y_off + base_row + 3u] = partial[3][0];
+    }
+}

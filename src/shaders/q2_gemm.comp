@@ -1,0 +1,115 @@
+#version 450
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Weights { uint packedW[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Factors { uint factorWords[]; };
+layout(set = 0, binding = 2, std430) readonly buffer InputMat { vec4 x[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer OutputMat { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+    uint grid_x;
+    uint w_off;
+    uint f_off;
+    uint x_off;
+    uint y_off;
+    uint factor_mode;
+    uint batch;
+    uint out_stride;
+} pc;
+
+shared float partial[16][64];
+
+void load_factors(uint fbase, uint g, out float a, out float b) {
+    if (pc.factor_mode == 0u) {
+        uint fu = factorWords[fbase + g];
+        a = uintBitsToFloat(fu << 16u);
+        b = uintBitsToFloat(fu & 0xFFFF0000u);
+    } else {
+        uint fi = fbase + g * 2u;
+        a = uintBitsToFloat(factorWords[fi]);
+        b = uintBitsToFloat(factorWords[fi + 1u]);
+    }
+}
+
+void main() {
+    uint base_row = (gl_WorkGroupID.y * pc.grid_x + gl_WorkGroupID.x) * 4u;
+    if (base_row >= pc.rows) return;
+    uint t_base = gl_WorkGroupID.z * 4u;
+    uint lane = gl_LocalInvocationID.x;
+    uint cols16 = pc.cols >> 4u;
+    uint cols4 = pc.cols >> 2u;
+    uint groups = pc.cols >> 6u;
+    uint fstride = (pc.factor_mode == 0u) ? groups : (groups * 2u);
+    uint tn = min(4u, pc.batch - t_base);
+
+    float acc[4][4];
+    for (int r = 0; r < 4; ++r) {
+        for (int k = 0; k < 4; ++k) acc[r][k] = 0.0;
+    }
+
+    uint wbase0 = pc.w_off + base_row * cols16;
+    uint fbase0 = pc.f_off + base_row * fstride;
+
+    for (uint i = lane; i < cols16; i += 64u) {
+        vec4 x0[4], x1[4], x2[4], x3[4];
+        float sx[4];
+        for (uint k = 0u; k < 4u; ++k) {
+            if (k < tn) {
+                uint xi = pc.x_off + (t_base + k) * cols4 + i * 4u;
+                x0[k] = x[xi + 0u];
+                x1[k] = x[xi + 1u];
+                x2[k] = x[xi + 2u];
+                x3[k] = x[xi + 3u];
+                vec4 sv = (x0[k] + x1[k]) + (x2[k] + x3[k]);
+                sx[k] = (sv.x + sv.y) + (sv.z + sv.w);
+            } else {
+                x0[k] = vec4(0.0);
+                x1[k] = vec4(0.0);
+                x2[k] = vec4(0.0);
+                x3[k] = vec4(0.0);
+                sx[k] = 0.0;
+            }
+        }
+        uint g = i >> 2u;
+        for (uint r = 0u; r < 4u; ++r) {
+            if (base_row + r >= pc.rows) break;
+            uint pw = packedW[wbase0 + r * cols16 + i];
+            vec4 w0 = vec4(uvec4(pw,        pw >>  2u, pw >>  4u, pw >>  6u) & uvec4(3u));
+            vec4 w1 = vec4(uvec4(pw >>  8u, pw >> 10u, pw >> 12u, pw >> 14u) & uvec4(3u));
+            vec4 w2 = vec4(uvec4(pw >> 16u, pw >> 18u, pw >> 20u, pw >> 22u) & uvec4(3u));
+            vec4 w3 = vec4(uvec4(pw >> 24u, pw >> 26u, pw >> 28u, pw >> 30u) & uvec4(3u));
+            float a, b;
+            load_factors(fbase0 + r * fstride, g, a, b);
+            for (uint k = 0u; k < tn; ++k) {
+                float d = dot(w0, x0[k]) + dot(w1, x1[k]) + dot(w2, x2[k]) + dot(w3, x3[k]);
+                acc[r][k] += a * d + b * sx[k];
+            }
+        }
+    }
+
+    for (uint r = 0u; r < 4u; ++r) {
+        for (uint k = 0u; k < 4u; ++k) {
+            partial[r * 4u + k][lane] = acc[r][k];
+        }
+    }
+
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        barrier();
+        if (lane < s) {
+            for (uint idx = 0u; idx < 16u; ++idx) {
+                partial[idx][lane] += partial[idx][lane + s];
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        for (uint r = 0u; r < 4u; ++r) {
+            if (base_row + r >= pc.rows) break;
+            for (uint k = 0u; k < tn; ++k) {
+                y[pc.y_off + (t_base + k) * pc.out_stride + base_row + r] = partial[r * 4u + k][0];
+            }
+        }
+    }
+}
