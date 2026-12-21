@@ -373,6 +373,247 @@ int main() {
     assert(budget >= 64ull * 1024 * 1024);
     (void)st;
 
+    // 8. OCP FP8 E4M3FN LUT & Array::type == 4 tests
+    {
+        assert(fp8_e4m3_to_f32(0x00u) == 0.f);
+        assert(fp8_e4m3_to_f32(0x80u) == 0.f);
+        assert(fp8_e4m3_to_f32(0x7Fu) == 0.f); // NaN safe
+        assert(fp8_e4m3_to_f32(0xFFu) == 0.f); // NaN safe
+        // Subnormals: e=0, m=1..7 -> (m/8)*(1/64) = m/512
+        for (uint8_t m = 1; m <= 7; ++m) {
+            assert(fp8_e4m3_to_f32(m) == float(m) / 512.f);
+            assert(fp8_e4m3_to_f32(uint8_t(0x80u | m)) == -float(m) / 512.f);
+        }
+        // Normals: 1.0 (e=7, m=0 -> 0x38), 1.5 (0x3C), -2.5 (0xC2), min normal (0x08), max (0x7E = 448.0)
+        assert(fp8_e4m3_to_f32(0x08u) == 1.f / 64.f);
+        assert(fp8_e4m3_to_f32(0x38u) == 1.f);
+        assert(fp8_e4m3_to_f32(0x3Cu) == 1.5f);
+        assert(fp8_e4m3_to_f32(0xC2u) == -2.5f);
+        assert(fp8_e4m3_to_f32(0x7Eu) == 448.f);
+        assert(fp8_e4m3_to_f32(0xFEu) == -448.f);
+        // Verify full 256-entry table against direct formula
+        for (int i = 0; i < 256; ++i) {
+            uint8_t b = uint8_t(i);
+            float got = fp8_e4m3_to_f32(b);
+            float expected = 0.f;
+            if ((b & 0x7Fu) != 0x7Fu) {
+                float sgn = (b & 0x80u) ? -1.f : 1.f;
+                int e = (b >> 3) & 0xF;
+                int m = b & 0x7;
+                expected = (e == 0)
+                    ? sgn * (float(m) / 8.f) * (1.f / 64.f)
+                    : sgn * (1.f + float(m) / 8.f) * std::ldexp(1.f, e - 7);
+            }
+            assert(std::isfinite(got));
+            assert(got == expected);
+        }
+        uint8_t fp8_arr[4] = {0x38u, 0x7Eu, 0x7Fu, 0xC2u};
+        Array a{fp8_arr, 4, 4};
+        assert(a.at(0) == 1.f && a.at(1) == 448.f && a.at(2) == 0.f && a.at(3) == -2.5f);
+    }
+
+    // 9. softcap_f32 & situ_f32 tests (extreme +/-100, 0, NaN, beta <= 0)
+    {
+        constexpr float inf = std::numeric_limits<float>::infinity();
+        constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+        assert(softcap_f32(0.f, 30.f) == 0.f);
+        assert(softcap_f32(nan, 30.f) == 0.f);
+        assert(softcap_f32(nan, 0.f) == 0.f);
+        assert(softcap_f32(5.f, 0.f) == 5.f);
+        assert(softcap_f32(-5.f, -2.f) == -5.f);
+        float sc_pos = softcap_f32(100.f, 30.f);
+        float sc_neg = softcap_f32(-100.f, 30.f);
+        assert(std::fabs(sc_pos - 30.f * std::tanh(100.f / 30.f)) < 1e-5f);
+        assert(std::fabs(sc_neg + sc_pos) < 1e-6f);
+        assert(softcap_f32(inf, 30.f) == 30.f);
+        assert(softcap_f32(-inf, 30.f) == -30.f);
+
+        assert(situ_f32(0.f, 30.f) == 0.f);
+        assert(situ_f32(nan, 30.f) == 0.f);
+        assert(situ_f32(nan, 0.f) == 0.f);
+        assert(std::fabs(situ_f32(100.f, 30.f) - sc_pos) < 1e-5f);
+        assert(situ_f32(-100.f, 30.f) == 0.f);
+        assert(situ_f32(inf, 30.f) == 30.f);
+        assert(situ_f32(-inf, 30.f) == 0.f);
+        assert(situ_f32(-inf, 0.f) == 0.f);
+        assert(std::isinf(situ_f32(inf, 0.f)) && situ_f32(inf, 0.f) > 0.f);
+        float si_mid = situ_f32(2.f, 10.f);
+        assert(std::fabs(si_mid - (10.f * std::tanh(0.2f) * sigmoid(2.f))) < 1e-6f);
+    }
+
+    // 10. Affine Q4 (bits=4, g64) tests: exact unpack, exact product, SDOT (< 0.5% RMS),
+    //     run_sdot_range (non-multiple-of-4 splits), gemm_into (batch=1,3,4,7)
+    {
+        constexpr int rows = 131, cols = 512, banks = 2; // non-multiple of 4 rows!
+        size_t total = size_t(rows) * cols * banks;
+        std::vector<uint8_t> pk(total / 2, 0);
+        V sc(total / 64), bi(total / 64), exp_w(total), x(cols);
+        for (size_t i = 0; i < sc.size(); ++i) {
+            sc[i] = 0.015f * float(1 + (i % 7));
+            bi[i] = -0.11f * float(1 + (i % 5));
+        }
+        for (size_t i = 0; i < total; ++i) {
+            unsigned q = unsigned((i * 29 + i / 17 + 5) & 0xFu);
+            pk[i / 2] |= uint8_t(q << ((i & 1) * 4));
+            exp_w[i] = float(q) * sc[i / 64] + bi[i / 64];
+        }
+        for (int j = 0; j < cols; ++j) x[j] = std::sin(j * 0.037f) + 0.3f * std::cos(j * 0.11f);
+        Matrix m{{pk.data(), total / 8, 3},
+                 {reinterpret_cast<uint8_t*>(sc.data()), sc.size(), 2},
+                 {reinterpret_cast<uint8_t*>(bi.data()), bi.size(), 2},
+                 rows, cols, 4, banks};
+        assert(!m.is_nvfp4());
+        V row_buf(cols);
+        QuantizedVec qv;
+        for (int bank = 0; bank < banks; ++bank) {
+            for (int r : {0, 1, 64, rows - 1}) {
+                size_t gr = size_t(bank) * rows + r;
+                m.unpack(gr, row_buf.data());
+                double ref_sum = 0.0;
+                for (int j = 0; j < cols; ++j) {
+                    assert(row_buf[j] == exp_w[gr * cols + j]);
+                    ref_sum += double(row_buf[j]) * double(x[j]);
+                }
+                assert(std::fabs(double(m.product(gr, x.data())) - ref_sum) < 1e-3);
+            }
+            V ref(rows), got(rows);
+            m.run_into(x.data(), ref.data(), bank, &pool);
+            m.run_sdot_into(x.data(), got.data(), bank, &pool, qv, true);
+            assert(qv.has_q4);
+            double err = rms_rel(ref, got);
+            if (err >= 0.005) {
+                fprintf(stderr, "FAIL: affine Q4 bank=%d SDOT rms_rel=%.6f\n", bank, err);
+                return 1;
+            }
+            // Non-multiple-of-4 splits
+            V ref_pq(rows, -999.f), split_out(rows, -999.f);
+            m.run_sdot_prequant_into(qv, ref_pq.data(), bank, &pool);
+            m.run_sdot_range(qv, split_out.data(), bank, 0, 3);
+            m.run_sdot_range(qv, split_out.data(), bank, 3, rows);
+            for (int r = 0; r < rows; ++r) {
+                assert(std::fabs(split_out[r] - ref_pq[r]) < 1e-4f);
+            }
+            V split3(rows, -999.f);
+            m.run_sdot_range(qv, split3.data(), bank, 0, 1);
+            m.run_sdot_range(qv, split3.data(), bank, 1, 66);
+            m.run_sdot_range(qv, split3.data(), bank, 66, rows);
+            for (int r = 0; r < rows; ++r) {
+                assert(std::fabs(split3[r] - ref_pq[r]) < 1e-4f);
+            }
+            // Batched GEMM (batch=1,3,4,7)
+            for (int batch : {1, 3, 4, 7}) {
+                V X(size_t(batch) * cols), Y(size_t(batch) * rows);
+                for (size_t k = 0; k < X.size(); ++k) X[k] = std::sin(k * 0.019f);
+                m.gemm_into(X.data(), batch, Y.data(), bank, &pool, false);
+                for (int t = 0; t < batch; ++t) {
+                    V rt(rows);
+                    m.run_into(X.data() + size_t(t) * cols, rt.data(), bank, nullptr);
+                    double gerr = rms_rel(rt, V(Y.begin() + size_t(t) * rows, Y.begin() + size_t(t + 1) * rows));
+                    assert(gerr < 1e-5);
+                }
+            }
+        }
+    }
+
+    // 11. NVFP4 (bits=4, scale.type=4, g16, 2 banks with distinct global scales) tests
+    {
+        constexpr int rows = 131, cols = 512, banks = 2; // non-multiple of 4 rows!
+        size_t total = size_t(rows) * cols * banks;
+        std::vector<uint8_t> pk(total / 2, 0);
+        std::vector<uint8_t> sc_fp8(total / 16, 0);
+        float global_scales[banks] = {0.375f, 2.25f};
+        V exp_w(total), x(cols);
+        uint32_t rng = 0x12345678u;
+        auto next_u32 = [&]() {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            return rng;
+        };
+        // Valid non-NaN E4M3 encodings spanning positive/negative/subnormal/normal values
+        const uint8_t sample_fp8[] = {
+            0x38u, 0x3Cu, 0x40u, 0x28u, 0xB0u, 0x34u, 0x44u, 0x2Cu,
+            0x04u, 0xB8u, 0x30u, 0x48u, 0x7Fu // include 0x7F NaN -> 0.f safety check
+        };
+        for (size_t i = 0; i < sc_fp8.size(); ++i) {
+            sc_fp8[i] = sample_fp8[next_u32() % (sizeof(sample_fp8) / sizeof(sample_fp8[0]))];
+        }
+        for (size_t i = 0; i < total; ++i) {
+            unsigned q = next_u32() & 0xFu;
+            pk[i / 2] |= uint8_t(q << ((i & 1) * 4));
+            size_t bank = i / (size_t(rows) * cols);
+            exp_w[i] = FP4_E2M1[q] * fp8_e4m3_to_f32(sc_fp8[i / 16]) * global_scales[bank];
+        }
+        for (int j = 0; j < cols; ++j) x[j] = std::sin(j * 0.037f) + 0.3f * std::cos(j * 0.11f);
+        Matrix m{{pk.data(), total / 8, 3},
+                 {sc_fp8.data(), sc_fp8.size(), 4},
+                 {reinterpret_cast<uint8_t*>(global_scales), banks, 2},
+                 rows, cols, 4, banks};
+        assert(m.is_nvfp4());
+        assert(m.nvfp4_global_scale(0) == 0.375f);
+        assert(m.nvfp4_global_scale(1) == 2.25f);
+        assert(m.nvfp4_global_scale(2) == 1.f); // out-of-range fallback
+        Matrix m_nobias{{pk.data(), total / 8, 3}, {sc_fp8.data(), sc_fp8.size(), 4}, {nullptr, 0, 2}, rows, cols, 4, banks};
+        assert(m_nobias.nvfp4_global_scale(0) == 1.f);
+
+        V row_buf(cols);
+        QuantizedVec qv;
+        for (int bank = 0; bank < banks; ++bank) {
+            for (int r : {0, 1, 64, rows - 1}) {
+                size_t gr = size_t(bank) * rows + r;
+                m.unpack(gr, row_buf.data());
+                double ref_sum = 0.0;
+                for (int j = 0; j < cols; ++j) {
+                    assert(row_buf[j] == exp_w[gr * cols + j]);
+                    ref_sum += double(row_buf[j]) * double(x[j]);
+                }
+                assert(std::fabs(double(m.product(gr, x.data())) - ref_sum) < 1e-3);
+            }
+            V ref(rows), got(rows);
+            m.run_into(x.data(), ref.data(), bank, &pool);
+            m.run_sdot_into(x.data(), got.data(), bank, &pool, qv, true);
+            double err = rms_rel(ref, got);
+            if (err >= 0.005) {
+                fprintf(stderr, "FAIL: NVFP4 bank=%d SDOT rms_rel=%.6f\n", bank, err);
+                return 1;
+            }
+            // Exact parity vs FP32 dot with dequantized int8 input (catches any packing/LUT/scale bug)
+            V x_deq(cols), ref_deq(rows);
+            for (int g = 0; g < cols / 64; ++g) {
+                for (int j = 0; j < 64; ++j) x_deq[g * 64 + j] = float(qv.xq_lin[g * 64 + j]) * qv.x_scale[g];
+            }
+            m.run_into(x_deq.data(), ref_deq.data(), bank, &pool);
+            assert(rms_rel(ref_deq, got) < 1e-5);
+            // Non-multiple-of-4 splits
+            V ref_pq(rows, -999.f), split_out(rows, -999.f);
+            m.run_sdot_prequant_into(qv, ref_pq.data(), bank, &pool);
+            m.run_sdot_range(qv, split_out.data(), bank, 0, 3);
+            m.run_sdot_range(qv, split_out.data(), bank, 3, rows);
+            for (int r = 0; r < rows; ++r) {
+                assert(std::fabs(split_out[r] - ref_pq[r]) < 1e-4f);
+            }
+            V split3(rows, -999.f);
+            m.run_sdot_range(qv, split3.data(), bank, 0, 1);
+            m.run_sdot_range(qv, split3.data(), bank, 1, 66);
+            m.run_sdot_range(qv, split3.data(), bank, 66, rows);
+            for (int r = 0; r < rows; ++r) {
+                assert(std::fabs(split3[r] - ref_pq[r]) < 1e-4f);
+            }
+            // Batched GEMM (batch=1,3,4,7)
+            for (int batch : {1, 3, 4, 7}) {
+                V X(size_t(batch) * cols), Y(size_t(batch) * rows);
+                for (size_t k = 0; k < X.size(); ++k) X[k] = std::sin(k * 0.019f);
+                m.gemm_into(X.data(), batch, Y.data(), bank, &pool, false);
+                for (int t = 0; t < batch; ++t) {
+                    V rt(rows);
+                    m.run_into(X.data() + size_t(t) * cols, rt.data(), bank, nullptr);
+                    double gerr = rms_rel(rt, V(Y.begin() + size_t(t) * rows, Y.begin() + size_t(t + 1) * rows));
+                    assert(gerr < 1e-5);
+                }
+            }
+        }
+    }
+
     printf("math-test passed (ISA: %s, cores: %d)\n", cpu_isa_string().c_str(), cpu_features().cores);
     return 0;
 }

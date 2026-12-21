@@ -2,6 +2,7 @@
 #include "cpu_features.hpp"
 #include "threadpool.hpp"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -117,6 +118,49 @@ inline uint16_t f32_to_bf16(float f) {
     uint32_t lsb = (u >> 16) & 1u;
     return uint16_t((u + 0x7FFFu + lsb) >> 16);
 }
+
+// Exact OCP FP8 E4M3FN lookup table (NaN encodings 0x7F/0xFF map to 0.f).
+inline constexpr std::array<float, 256> make_fp8_e4m3_lut() {
+    constexpr float exp_pow[16] = {
+        1.f / 64.f,
+        1.f / 64.f, 1.f / 32.f, 1.f / 16.f, 1.f / 8.f,
+        1.f / 4.f,  1.f / 2.f,  1.f,        2.f,
+        4.f,        8.f,        16.f,       32.f,
+        64.f,       128.f,      256.f
+    };
+    std::array<float, 256> t{};
+    for (int i = 0; i < 256; ++i) {
+        uint8_t b = uint8_t(i);
+        if ((b & 0x7Fu) == 0x7Fu) {
+            t[i] = 0.f;
+            continue;
+        }
+        float sign = (b & 0x80u) ? -1.f : 1.f;
+        int e = (b >> 3) & 0xF;
+        int m = b & 0x7;
+        if (e == 0) {
+            t[i] = sign * (float(m) * (1.f / 8.f)) * (1.f / 64.f);
+        } else {
+            t[i] = sign * (1.f + float(m) * (1.f / 8.f)) * exp_pow[e];
+        }
+    }
+    return t;
+}
+
+inline float fp8_e4m3_to_f32(uint8_t b) {
+    static constexpr std::array<float, 256> kLut = make_fp8_e4m3_lut();
+    return kLut[b];
+}
+
+// Exact OCP FP4 E2M1 tables (MLX U32 packing: low nibble = even col, high nibble = odd col).
+inline constexpr float FP4_E2M1[16] = {
+    0.f,  0.5f,  1.f,  1.5f,  2.f,  3.f,  4.f,  6.f,
+   -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f
+};
+inline constexpr int8_t FP4_E2M1_X2[16] = {
+    0,  1,  2,  3,  4,  6,  8,  12,
+    0, -1, -2, -3, -4, -6, -8, -12
+};
 
 inline float sigmoid(float x) {
     if (std::isnan(x)) return 0.5f;
@@ -275,6 +319,19 @@ inline float silu(float x) {
     return x * sigmoid(x);
 }
 
+inline float softcap_f32(float x, float beta) {
+    if (std::isnan(x)) return 0.f;
+    return beta > 0.f ? beta * std::tanh(x / beta) : x;
+}
+
+inline float situ_f32(float x, float beta) {
+    if (std::isnan(x)) return 0.f;
+    if (x <= -80.f) return 0.f;
+    float c = beta > 0.f ? beta * std::tanh(x / beta) : x;
+    if (x >= 80.f) return c;
+    return c * sigmoid(x);
+}
+
 inline float dot(const float* a, const float* b, int n) {
 #if defined(__aarch64__)
     float32x4_t acc0 = vdupq_n_f32(0), acc1 = vdupq_n_f32(0);
@@ -389,10 +446,12 @@ struct QuantizedVec {
     int cols = 0;
     int groups = 0;
     bool has_q2 = false;
+    bool has_q4 = false;
     std::vector<float> sum_x;
     std::vector<float> x_scale;
-    std::vector<int8_t> xq_lin; // linear order for Q8 SDOT
+    std::vector<int8_t> xq_lin; // linear order for Q8 / NVFP4 SDOT
     std::vector<int8_t> xq_q2;  // stride-4 deinterleaved planes (4x16 per group) for Q2 SDOT
+    std::vector<int8_t> xq_q4;  // stride-2 deinterleaved planes (2x32 per group) for Affine Q4 SDOT
 
     void ensure(int c) {
         if (cols == c) return;
@@ -402,17 +461,21 @@ struct QuantizedVec {
         x_scale.resize(groups);
         xq_lin.resize(c);
         xq_q2.resize(c);
+        xq_q4.resize(c);
     }
 };
 
-inline void quantize_input(const float* x, int cols, QuantizedVec& qv, bool need_q2 = true) {
+inline void quantize_input(const float* x, int cols, QuantizedVec& qv,
+                           bool need_q2 = true, bool need_q4 = false) {
     qv.ensure(cols);
     qv.has_q2 = need_q2;
+    qv.has_q4 = need_q4;
     const int groups = cols / 64;
     for (int g = 0; g < groups; ++g) {
         const float* xg = x + g * 64;
         int8_t* ql = qv.xq_lin.data() + g * 64;
         int8_t* qq = qv.xq_q2.data() + g * 64;
+        int8_t* qq4 = qv.xq_q4.data() + g * 64;
         float max_abs = 0.f;
         float s = 0.f;
 #if defined(__aarch64__)
@@ -440,6 +503,7 @@ inline void quantize_input(const float* x, int cols, QuantizedVec& qv, bool need
         if (max_abs == 0.f) {
             std::memset(ql, 0, 64);
             if (need_q2) std::memset(qq, 0, 64);
+            if (need_q4) std::memset(qq4, 0, 64);
             continue;
         }
 #if defined(__aarch64__)
@@ -464,6 +528,14 @@ inline void quantize_input(const float* x, int cols, QuantizedVec& qv, bool need
             vst1q_s8(qq + 32, d.val[2]);
             vst1q_s8(qq + 48, d.val[3]);
         }
+        if (need_q4) {
+            int8x16x2_t d0 = vld2q_s8(ql);
+            int8x16x2_t d1 = vld2q_s8(ql + 32);
+            vst1q_s8(qq4 + 0, d0.val[0]);
+            vst1q_s8(qq4 + 16, d1.val[0]);
+            vst1q_s8(qq4 + 32, d0.val[1]);
+            vst1q_s8(qq4 + 48, d1.val[1]);
+        }
 #else
         for (int j = 0; j < 64; ++j) {
             int q = int(std::lrintf(xg[j] * inv));
@@ -472,6 +544,7 @@ inline void quantize_input(const float* x, int cols, QuantizedVec& qv, bool need
             int8_t qb = static_cast<int8_t>(q);
             ql[j] = qb;
             if (need_q2) qq[(j & 3) * 16 + (j >> 2)] = qb;
+            if (need_q4) qq4[(j & 1) * 32 + (j >> 1)] = qb;
         }
 #endif
     }
@@ -482,7 +555,7 @@ inline void quantize_input(const float* x, int cols, QuantizedVec& qv, bool need
 struct Array {
     const uint8_t* p{};
     size_t count{};
-    int type{}; // 0=BF16, 1=F16, 2=F32, 3=packed U32
+    int type{}; // 0=BF16, 1=F16, 2=F32, 3=packed U32, 4=OCP FP8 E4M3FN
     float at(size_t i) const {
         if (type == 0) {
             uint16_t u;
@@ -494,19 +567,33 @@ struct Array {
             std::memcpy(&u, p + 2 * i, 2);
             return f16_to_f32(u);
         }
+        if (type == 4) {
+            return fp8_e4m3_to_f32(p[i]);
+        }
         float f;
         std::memcpy(&f, p + 4 * i, 4);
         return f;
     }
 };
 
-// One affine group has 64 consecutive values. Within a word the
-// least significant bits correspond to the earliest column.
+// One affine group has 64 consecutive values (NVFP4: 16 values per E4M3 scale).
+// Within a word the least significant bits correspond to the earliest column.
 // C-ABI layout MUST match engine.py.
 struct Matrix {
     Array weights, scale, bias;
     int rows{}, cols{}, bits{};
     size_t banks{};
+
+    bool is_nvfp4() const { return bits == 4 && scale.type == 4; }
+
+    float nvfp4_global_scale(size_t bank) const {
+        if (bias.p != nullptr && bank < bias.count) {
+            float gs = 1.f;
+            std::memcpy(&gs, bias.p + bank * 4, 4);
+            return gs;
+        }
+        return 1.f;
+    }
 
     void unpack(size_t r, float* y) const {
         size_t start = r * size_t(cols);
@@ -515,11 +602,32 @@ struct Matrix {
             return;
         }
         auto p = weights.p + start * size_t(bits) / 8;
+        if (is_nvfp4()) {
+            const float gs = nvfp4_global_scale(r / size_t(rows));
+            for (int k = 0; k < cols; k += 16) {
+                const size_t g16 = (start + k) / 16;
+                const float s = fp8_e4m3_to_f32(scale.p[g16]) * gs;
+                const uint8_t* pg = p + k / 2;
+                for (int j = 0; j < 8; ++j) {
+                    uint8_t byte = pg[j];
+                    y[k + 2 * j + 0] = FP4_E2M1[byte & 0xFu] * s;
+                    y[k + 2 * j + 1] = FP4_E2M1[byte >> 4] * s;
+                }
+            }
+            return;
+        }
         for (int k = 0; k < cols; k += 64) {
             auto g = (start + k) / 64;
             float a = scale.at(g), b = bias.at(g);
             if (bits == 8) {
                 for (int j = 0; j < 64; ++j) y[k + j] = a * p[k + j] + b;
+            } else if (bits == 4) {
+                const uint8_t* pg = p + k / 2;
+                for (int j = 0; j < 32; ++j) {
+                    uint8_t byte = pg[j];
+                    y[k + 2 * j + 0] = a * float(byte & 0xFu) + b;
+                    y[k + 2 * j + 1] = a * float(byte >> 4) + b;
+                }
             } else {
                 const uint8_t* pg = p + k / 4;
                 for (int j = 0; j < 16; ++j) {
@@ -548,6 +656,22 @@ struct Matrix {
             return sum;
         }
         auto p = weights.p + start * size_t(bits) / 8;
+        if (is_nvfp4()) {
+            const float gs = nvfp4_global_scale(r / size_t(rows));
+            for (int k = 0; k < cols; k += 16) {
+                const size_t g16 = (start + k) / 16;
+                const float s = fp8_e4m3_to_f32(scale.p[g16]) * gs;
+                const uint8_t* pg = p + k / 2;
+                float wdot = 0.f;
+                for (int j = 0; j < 8; ++j) {
+                    uint8_t byte = pg[j];
+                    wdot += FP4_E2M1[byte & 0xFu] * x[k + 2 * j + 0] +
+                            FP4_E2M1[byte >> 4] * x[k + 2 * j + 1];
+                }
+                sum += s * wdot;
+            }
+            return sum;
+        }
         for (int k = 0; k < cols; k += 64) {
             auto g = (start + k) / 64;
             float a = scale.at(g), b = bias.at(g);
@@ -567,6 +691,19 @@ struct Matrix {
                         float((bv >> 6) & 3u),
                     };
                     acc = vfmaq_f32(acc, vld1q_f32(wf), xv);
+                }
+            } else if (bits == 4) {
+                const uint8_t* pg = p + k / 2;
+                for (int j = 0; j < 64; j += 8) {
+                    uint32_t b0 = pg[j / 2 + 0], b1 = pg[j / 2 + 1];
+                    uint32_t b2 = pg[j / 2 + 2], b3 = pg[j / 2 + 3];
+                    float32x4_t x0 = vld1q_f32(x + k + j);
+                    float32x4_t x1 = vld1q_f32(x + k + j + 4);
+                    xsum = vaddq_f32(xsum, vaddq_f32(x0, x1));
+                    float wf0[4] = {float(b0 & 0xFu), float(b0 >> 4), float(b1 & 0xFu), float(b1 >> 4)};
+                    float wf1[4] = {float(b2 & 0xFu), float(b2 >> 4), float(b3 & 0xFu), float(b3 >> 4)};
+                    acc = vfmaq_f32(acc, vld1q_f32(wf0), x0);
+                    acc = vfmaq_f32(acc, vld1q_f32(wf1), x1);
                 }
             } else {
                 const uint8_t* pg = p + k;
@@ -590,6 +727,14 @@ struct Matrix {
                     wdot += float(pg[j]) * xj;
                     xsum += xj;
                 }
+            } else if (bits == 4) {
+                const uint8_t* pg = p + k / 2;
+                for (int j = 0; j < 32; ++j) {
+                    uint8_t byte = pg[j];
+                    const float* xj = x + k + 2 * j;
+                    wdot += float(byte & 0xFu) * xj[0] + float(byte >> 4) * xj[1];
+                    xsum += xj[0] + xj[1];
+                }
             } else {
                 const uint8_t* pg = p + k / 4;
                 for (int j = 0; j < 16; ++j) {
@@ -606,7 +751,7 @@ struct Matrix {
         return sum;
     }
 
-    // Portable / SDOT quantized dot product for one row (Q2 or Q8).
+    // Portable / SDOT quantized dot product for one row (Q2, Affine Q4, NVFP4, or Q8).
     // Uses int8 activations (QuantizedVec) and exact algebraic bias factoring.
     float product_sdot(size_t r, const QuantizedVec& qv) const {
         const int groups = cols / 64;
@@ -630,6 +775,43 @@ struct Matrix {
                 sum += a * qv.x_scale[g] * float(vaddvq_s32(d)) + (128.f * a + b) * qv.sum_x[g];
             }
             return sum;
+        } else if (bits == 4) {
+            if (is_nvfp4()) {
+                const float half_gs = 0.5f * nvfp4_global_scale(r / size_t(rows));
+                const size_t gbase16 = start / 16;
+                const int8x16_t lut = vld1q_s8(FP4_E2M1_X2);
+                const uint8x8_t mask15 = vdup_n_u8(0x0F);
+                for (int g = 0; g < groups; ++g) {
+                    float gsum = 0.f;
+                    for (int sg = 0; sg < 4; ++sg) {
+                        uint8x8_t raw = vld1_u8(p + g * 32 + sg * 8);
+                        uint8x8_t lo = vand_u8(raw, mask15);
+                        uint8x8_t hi = vshr_n_u8(raw, 4);
+                        uint8x16_t idx = vcombine_u8(vzip1_u8(lo, hi), vzip2_u8(lo, hi));
+                        int8x16_t w = vqtbl1q_s8(lut, idx);
+                        int32x4_t d = vdotq_s32(vdupq_n_s32(0), w, vld1q_s8(qv.xq_lin.data() + g * 64 + sg * 16));
+                        gsum += fp8_e4m3_to_f32(scale.p[gbase16 + size_t(g) * 4 + size_t(sg)]) * float(vaddvq_s32(d));
+                    }
+                    sum += half_gs * qv.x_scale[g] * gsum;
+                }
+                return sum;
+            } else {
+                const uint8x16_t mask15 = vdupq_n_u8(0x0F);
+                for (int g = 0; g < groups; ++g) {
+                    uint8x16_t raw0 = vld1q_u8(p + g * 32);
+                    uint8x16_t raw1 = vld1q_u8(p + g * 32 + 16);
+                    const int8_t* xg = qv.xq_q4.data() + g * 64;
+                    int32x4_t d = vdupq_n_s32(0);
+                    d = vdotq_s32(d, vreinterpretq_s8_u8(vandq_u8(raw0, mask15)), vld1q_s8(xg + 0));
+                    d = vdotq_s32(d, vreinterpretq_s8_u8(vandq_u8(raw1, mask15)), vld1q_s8(xg + 16));
+                    d = vdotq_s32(d, vreinterpretq_s8_u8(vshrq_n_u8(raw0, 4)), vld1q_s8(xg + 32));
+                    d = vdotq_s32(d, vreinterpretq_s8_u8(vshrq_n_u8(raw1, 4)), vld1q_s8(xg + 48));
+                    float a = scale.at(gbase + g);
+                    float b = bias.at(gbase + g);
+                    sum += a * qv.x_scale[g] * float(vaddvq_s32(d)) + b * qv.sum_x[g];
+                }
+                return sum;
+            }
         } else {
             const uint8x16_t mask3 = vdupq_n_u8(3);
             for (int g = 0; g < groups; ++g) {
@@ -659,6 +841,40 @@ struct Matrix {
                 float a = scale.at(gbase + g);
                 float b = bias.at(gbase + g);
                 sum += a * qv.x_scale[g] * float(d) + (128.f * a + b) * qv.sum_x[g];
+            }
+        } else if (bits == 4) {
+            if (is_nvfp4()) {
+                const float half_gs = 0.5f * nvfp4_global_scale(r / size_t(rows));
+                const size_t gbase16 = start / 16;
+                for (int g = 0; g < groups; ++g) {
+                    float gsum = 0.f;
+                    for (int sg = 0; sg < 4; ++sg) {
+                        const uint8_t* pg = p + g * 32 + sg * 8;
+                        const int8_t* xg = qv.xq_lin.data() + g * 64 + sg * 16;
+                        int32_t d = 0;
+                        for (int j = 0; j < 8; ++j) {
+                            uint8_t byte = pg[j];
+                            d += int32_t(FP4_E2M1_X2[byte & 0xFu]) * int32_t(xg[2 * j + 0]);
+                            d += int32_t(FP4_E2M1_X2[byte >> 4]) * int32_t(xg[2 * j + 1]);
+                        }
+                        gsum += fp8_e4m3_to_f32(scale.p[gbase16 + size_t(g) * 4 + size_t(sg)]) * float(d);
+                    }
+                    sum += half_gs * qv.x_scale[g] * gsum;
+                }
+            } else {
+                for (int g = 0; g < groups; ++g) {
+                    const uint8_t* pg = p + g * 32;
+                    const int8_t* xg = qv.xq_q4.data() + g * 64;
+                    int32_t d = 0;
+                    for (int j = 0; j < 32; ++j) {
+                        uint8_t byte = pg[j];
+                        d += int32_t(byte & 0xFu) * int32_t(xg[0 + j]);
+                        d += int32_t(byte >> 4) * int32_t(xg[32 + j]);
+                    }
+                    float a = scale.at(gbase + g);
+                    float b = bias.at(gbase + g);
+                    sum += a * qv.x_scale[g] * float(d) + b * qv.sum_x[g];
+                }
             }
         } else {
             for (int g = 0; g < groups; ++g) {
@@ -772,6 +988,122 @@ struct Matrix {
                 acc_v = vfmaq_f32(acc_v, vmulq_n_f32(va, qv.x_scale[g]), df);
                 acc_v = vfmaq_n_f32(acc_v, vfmaq_f32(vb, va, v128), qv.sum_x[g]);
             }
+        } else if (bits == 4) {
+            if (is_nvfp4()) {
+                const int groups16 = cols / 16;
+                const size_t gb16[4] = {
+                    (r0 + 0) * size_t(groups16),
+                    (r0 + 1) * size_t(groups16),
+                    (r0 + 2) * size_t(groups16),
+                    (r0 + 3) * size_t(groups16),
+                };
+                const float half_gs = 0.5f * nvfp4_global_scale(r0 / size_t(rows));
+                const int8x16_t lut = vld1q_s8(FP4_E2M1_X2);
+                const uint8x8_t mask15 = vdup_n_u8(0x0F);
+                auto decode_16 = [&](const uint8_t* ptr) -> int8x16_t {
+                    uint8x8_t raw = vld1_u8(ptr);
+                    uint8x8_t lo = vand_u8(raw, mask15);
+                    uint8x8_t hi = vshr_n_u8(raw, 4);
+                    uint8x16_t idx = vcombine_u8(vzip1_u8(lo, hi), vzip2_u8(lo, hi));
+                    return vqtbl1q_s8(lut, idx);
+                };
+                for (int g = 0; g < groups; ++g) {
+#if defined(__clang__) || defined(__GNUC__)
+                    if (g + 2 < groups) {
+                        const size_t pf_off = size_t(g + 2) * 32;
+                        __builtin_prefetch(wp[0] + pf_off, 0, 1);
+                        __builtin_prefetch(wp[1] + pf_off, 0, 1);
+                        __builtin_prefetch(wp[2] + pf_off, 0, 1);
+                        __builtin_prefetch(wp[3] + pf_off, 0, 1);
+                    }
+#endif
+                    float32x4_t gsum = vdupq_n_f32(0.f);
+                    for (int sg = 0; sg < 4; ++sg) {
+                        int8x16_t xv = vld1q_s8(qv.xq_lin.data() + g * 64 + sg * 16);
+                        const size_t off = size_t(g) * 32 + size_t(sg) * 8;
+                        int32x4_t d0 = vdotq_s32(vdupq_n_s32(0), decode_16(wp[0] + off), xv);
+                        int32x4_t d1 = vdotq_s32(vdupq_n_s32(0), decode_16(wp[1] + off), xv);
+                        int32x4_t d2 = vdotq_s32(vdupq_n_s32(0), decode_16(wp[2] + off), xv);
+                        int32x4_t d3 = vdotq_s32(vdupq_n_s32(0), decode_16(wp[3] + off), xv);
+                        int32x4_t d0123 = vpaddq_s32(vpaddq_s32(d0, d1), vpaddq_s32(d2, d3));
+                        const size_t g16 = size_t(g) * 4 + size_t(sg);
+                        float sf[4] = {
+                            fp8_e4m3_to_f32(scale.p[gb16[0] + g16]),
+                            fp8_e4m3_to_f32(scale.p[gb16[1] + g16]),
+                            fp8_e4m3_to_f32(scale.p[gb16[2] + g16]),
+                            fp8_e4m3_to_f32(scale.p[gb16[3] + g16]),
+                        };
+                        gsum = vfmaq_f32(gsum, vld1q_f32(sf), vcvtq_f32_s32(d0123));
+                    }
+                    acc_v = vfmaq_n_f32(acc_v, gsum, half_gs * qv.x_scale[g]);
+                }
+            } else {
+                const uint8x16_t mask15 = vdupq_n_u8(0x0F);
+                for (int g = 0; g < groups; ++g) {
+#if defined(__clang__) || defined(__GNUC__)
+                    if (g + 2 < groups) {
+                        const size_t pf_off = size_t(g + 2) * 32;
+                        __builtin_prefetch(wp[0] + pf_off, 0, 1);
+                        __builtin_prefetch(wp[1] + pf_off, 0, 1);
+                        __builtin_prefetch(wp[2] + pf_off, 0, 1);
+                        __builtin_prefetch(wp[3] + pf_off, 0, 1);
+                    }
+#endif
+                    const int8_t* xg = qv.xq_q4.data() + g * 64;
+                    int8x16_t x0 = vld1q_s8(xg + 0);
+                    int8x16_t x1 = vld1q_s8(xg + 16);
+                    int8x16_t x2 = vld1q_s8(xg + 32);
+                    int8x16_t x3 = vld1q_s8(xg + 48);
+                    const size_t off = size_t(g) * 32;
+                    uint8x16_t a0 = vld1q_u8(wp[0] + off);
+                    uint8x16_t a1 = vld1q_u8(wp[1] + off);
+                    uint8x16_t a2 = vld1q_u8(wp[2] + off);
+                    uint8x16_t a3 = vld1q_u8(wp[3] + off);
+                    uint8x16_t b0 = vld1q_u8(wp[0] + off + 16);
+                    uint8x16_t b1 = vld1q_u8(wp[1] + off + 16);
+                    uint8x16_t b2 = vld1q_u8(wp[2] + off + 16);
+                    uint8x16_t b3 = vld1q_u8(wp[3] + off + 16);
+                    int32x4_t d0 = vdupq_n_s32(0), d1 = vdupq_n_s32(0);
+                    int32x4_t d2 = vdupq_n_s32(0), d3 = vdupq_n_s32(0);
+                    d0 = vdotq_s32(d0, vreinterpretq_s8_u8(vandq_u8(a0, mask15)), x0);
+                    d1 = vdotq_s32(d1, vreinterpretq_s8_u8(vandq_u8(a1, mask15)), x0);
+                    d2 = vdotq_s32(d2, vreinterpretq_s8_u8(vandq_u8(a2, mask15)), x0);
+                    d3 = vdotq_s32(d3, vreinterpretq_s8_u8(vandq_u8(a3, mask15)), x0);
+                    d0 = vdotq_s32(d0, vreinterpretq_s8_u8(vandq_u8(b0, mask15)), x1);
+                    d1 = vdotq_s32(d1, vreinterpretq_s8_u8(vandq_u8(b1, mask15)), x1);
+                    d2 = vdotq_s32(d2, vreinterpretq_s8_u8(vandq_u8(b2, mask15)), x1);
+                    d3 = vdotq_s32(d3, vreinterpretq_s8_u8(vandq_u8(b3, mask15)), x1);
+                    d0 = vdotq_s32(d0, vreinterpretq_s8_u8(vshrq_n_u8(a0, 4)), x2);
+                    d1 = vdotq_s32(d1, vreinterpretq_s8_u8(vshrq_n_u8(a1, 4)), x2);
+                    d2 = vdotq_s32(d2, vreinterpretq_s8_u8(vshrq_n_u8(a2, 4)), x2);
+                    d3 = vdotq_s32(d3, vreinterpretq_s8_u8(vshrq_n_u8(a3, 4)), x2);
+                    d0 = vdotq_s32(d0, vreinterpretq_s8_u8(vshrq_n_u8(b0, 4)), x3);
+                    d1 = vdotq_s32(d1, vreinterpretq_s8_u8(vshrq_n_u8(b1, 4)), x3);
+                    d2 = vdotq_s32(d2, vreinterpretq_s8_u8(vshrq_n_u8(b2, 4)), x3);
+                    d3 = vdotq_s32(d3, vreinterpretq_s8_u8(vshrq_n_u8(b3, 4)), x3);
+                    int32x4_t d01 = vpaddq_s32(d0, d1);
+                    int32x4_t d23 = vpaddq_s32(d2, d3);
+                    float32x4_t df = vcvtq_f32_s32(vpaddq_s32(d01, d23));
+                    float32x4_t va, vb;
+                    if (bf16_sb) {
+                        va = load_4_bf16(scale.p, gb[0] + g, gb[1] + g, gb[2] + g, gb[3] + g);
+                        vb = load_4_bf16(bias.p, gb[0] + g, gb[1] + g, gb[2] + g, gb[3] + g);
+                    } else {
+                        float af[4] = {
+                            scale.at(gb[0] + g), scale.at(gb[1] + g),
+                            scale.at(gb[2] + g), scale.at(gb[3] + g)
+                        };
+                        float bf[4] = {
+                            bias.at(gb[0] + g), bias.at(gb[1] + g),
+                            bias.at(gb[2] + g), bias.at(gb[3] + g)
+                        };
+                        va = vld1q_f32(af);
+                        vb = vld1q_f32(bf);
+                    }
+                    acc_v = vfmaq_f32(acc_v, vmulq_n_f32(va, qv.x_scale[g]), df);
+                    acc_v = vfmaq_n_f32(acc_v, vb, qv.sum_x[g]);
+                }
+            }
         } else {
             const uint8x16_t mask3 = vdupq_n_u8(3);
             for (int g = 0; g < groups; ++g) {
@@ -863,14 +1195,15 @@ struct Matrix {
             run_into(x, y, bank, pool);
             return;
         }
-        quantize_input(x, cols, qv, bits == 2);
+        quantize_input(x, cols, qv, bits == 2, bits == 4 && !is_nvfp4());
         run_sdot_prequant_into(qv, y, bank, pool);
     }
 
     void run_sdot_range(const QuantizedVec& qv, float* y, size_t bank,
                         int row_begin, int row_end) const {
         check(bank < banks && bits != 0 && qv.cols == cols &&
-                  (bits != 2 || qv.has_q2), "sdot range shape");
+                  (bits != 2 || qv.has_q2) &&
+                  (bits != 4 || is_nvfp4() || qv.has_q4), "sdot range shape");
         if (row_begin < 0) row_begin = 0;
         if (row_end > rows) row_end = rows;
         if (row_begin >= row_end) return;
@@ -890,7 +1223,8 @@ struct Matrix {
     void run_sdot_prequant_into(const QuantizedVec& qv, float* y, size_t bank = 0,
                                 ThreadPool* pool = nullptr) const {
         check(bank < banks && bits != 0 && qv.cols == cols &&
-                  (bits != 2 || qv.has_q2), "sdot prequant shape");
+                  (bits != 2 || qv.has_q2) &&
+                  (bits != 4 || is_nvfp4() || qv.has_q4), "sdot prequant shape");
         const size_t base = bank * size_t(rows);
         auto work = [&](int begin, int end) {
             int i = begin;
@@ -927,14 +1261,15 @@ struct Matrix {
         }
         const size_t base = bank * size_t(rows);
         if (fast_q && bits && (cpu_features().dotprod || cpu_features().i8mm)) {
+            const bool nvfp4 = is_nvfp4();
             std::vector<QuantizedVec> qvs(batch);
             for (int t = 0; t < batch; ++t) {
-                quantize_input(X + size_t(t) * cols, cols, qvs[t], bits == 2);
+                quantize_input(X + size_t(t) * cols, cols, qvs[t], bits == 2, bits == 4 && !nvfp4);
             }
             auto work = [&](int begin, int end) {
                 const int groups = cols / 64;
 #if defined(DEARQWEN_HAVE_I8MM) && defined(__aarch64__)
-                if (cpu_features().i8mm) {
+                if (cpu_features().i8mm && (bits == 8 || bits == 2)) {
                     std::vector<float> sbuf0(groups), bbuf0(groups), sbuf1(groups), bbuf1(groups);
                     int r = begin;
                     for (; r + 2 <= end; r += 2) {
@@ -986,15 +1321,18 @@ struct Matrix {
 #endif
                 // SDOT row-reuse fallback: load weight row once across all tokens in tile of 4.
                 const size_t row_bytes = size_t(cols) * size_t(bits) / 8;
+                const int groups16 = cols / 16;
+                const float half_gs = nvfp4 ? (0.5f * nvfp4_global_scale(bank)) : 0.f;
                 for (int r = begin; r < end; ++r) {
                     const uint8_t* rp = weights.p + (base + r) * row_bytes;
                     const size_t gbase = (base + r) * size_t(groups);
+                    const size_t gbase16 = (base + r) * size_t(groups16);
                     for (int t0 = 0; t0 < batch; t0 += 4) {
                         int tn = std::min(4, batch - t0);
                         float acc[4] = {};
                         for (int g = 0; g < groups; ++g) {
-                            float a = scale.at(gbase + g);
-                            float b = bias.at(gbase + g);
+                            float a = nvfp4 ? 0.f : scale.at(gbase + g);
+                            float b = nvfp4 ? 0.f : bias.at(gbase + g);
 #if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
                             if (bits == 8) {
                                 const uint8x16_t sm = vdupq_n_u8(0x80);
@@ -1012,6 +1350,45 @@ struct Matrix {
                                     d = vdotq_s32(d, w2, vld1q_s8(xg + 32));
                                     d = vdotq_s32(d, w3, vld1q_s8(xg + 48));
                                     acc[k] += a * qvs[t0 + k].x_scale[g] * float(vaddvq_s32(d)) + c * qvs[t0 + k].sum_x[g];
+                                }
+                            } else if (bits == 4) {
+                                if (nvfp4) {
+                                    const int8x16_t lut = vld1q_s8(FP4_E2M1_X2);
+                                    const uint8x8_t mask15 = vdup_n_u8(0x0F);
+                                    float gsum[4] = {};
+                                    for (int sg = 0; sg < 4; ++sg) {
+                                        uint8x8_t raw = vld1_u8(rp + g * 32 + sg * 8);
+                                        uint8x8_t lo = vand_u8(raw, mask15);
+                                        uint8x8_t hi = vshr_n_u8(raw, 4);
+                                        uint8x16_t idx = vcombine_u8(vzip1_u8(lo, hi), vzip2_u8(lo, hi));
+                                        int8x16_t w = vqtbl1q_s8(lut, idx);
+                                        float sf = fp8_e4m3_to_f32(scale.p[gbase16 + size_t(g) * 4 + size_t(sg)]);
+                                        for (int k = 0; k < tn; ++k) {
+                                            const int8_t* xg = qvs[t0 + k].xq_lin.data() + g * 64 + sg * 16;
+                                            int32x4_t d = vdotq_s32(vdupq_n_s32(0), w, vld1q_s8(xg));
+                                            gsum[k] += sf * float(vaddvq_s32(d));
+                                        }
+                                    }
+                                    for (int k = 0; k < tn; ++k) {
+                                        acc[k] += half_gs * qvs[t0 + k].x_scale[g] * gsum[k];
+                                    }
+                                } else {
+                                    const uint8x16_t mask15 = vdupq_n_u8(0x0F);
+                                    uint8x16_t raw0 = vld1q_u8(rp + g * 32);
+                                    uint8x16_t raw1 = vld1q_u8(rp + g * 32 + 16);
+                                    int8x16_t w0 = vreinterpretq_s8_u8(vandq_u8(raw0, mask15));
+                                    int8x16_t w1 = vreinterpretq_s8_u8(vandq_u8(raw1, mask15));
+                                    int8x16_t w2 = vreinterpretq_s8_u8(vshrq_n_u8(raw0, 4));
+                                    int8x16_t w3 = vreinterpretq_s8_u8(vshrq_n_u8(raw1, 4));
+                                    for (int k = 0; k < tn; ++k) {
+                                        const int8_t* xg = qvs[t0 + k].xq_q4.data() + g * 64;
+                                        int32x4_t d = vdupq_n_s32(0);
+                                        d = vdotq_s32(d, w0, vld1q_s8(xg + 0));
+                                        d = vdotq_s32(d, w1, vld1q_s8(xg + 16));
+                                        d = vdotq_s32(d, w2, vld1q_s8(xg + 32));
+                                        d = vdotq_s32(d, w3, vld1q_s8(xg + 48));
+                                        acc[k] += a * qvs[t0 + k].x_scale[g] * float(vaddvq_s32(d)) + b * qvs[t0 + k].sum_x[g];
+                                    }
                                 }
                             } else {
                                 const uint8x16_t m3 = vdupq_n_u8(3);
@@ -1031,7 +1408,7 @@ struct Matrix {
                                 }
                             }
 #else
-                            (void)rp; (void)a; (void)b;
+                            (void)rp; (void)a; (void)b; (void)gbase16; (void)half_gs;
                             if (g == 0) {
                                 for (int k = 0; k < tn; ++k) {
                                     // Only reachable when ARM64 I8MM/DOTPROD is defined.
@@ -1092,7 +1469,8 @@ inline void run_multi_sdot_prequant(const QuantizedVec& qv,
         const Matrix* mat = mats[m];
         check(mat != nullptr && outs[m] != nullptr && mat->bits != 0 &&
                   mat->banks == 1 && qv.cols == mat->cols &&
-                  (mat->bits != 2 || qv.has_q2),
+                  (mat->bits != 2 || qv.has_q2) &&
+                  (mat->bits != 4 || mat->is_nvfp4() || qv.has_q4),
               "run_multi_sdot_prequant shape");
         int chunks = (mat->rows + 3) / 4;
         prefix[m + 1] = prefix[m] + chunks;
