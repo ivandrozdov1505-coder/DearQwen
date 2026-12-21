@@ -1,6 +1,8 @@
 #pragma once
 #include "math.hpp"
+#if !defined(_WIN32)
 #include <dlfcn.h>
+#endif
 #include <memory>
 #include <chrono>
 #include <cstdio>
@@ -17,12 +19,19 @@ struct Operand {
     int32_t zero=0;
 };
 struct Api {
+#if !defined(_WIN32)
     Handle so=dlopen("libneuralnetworks.so",RTLD_NOW|RTLD_LOCAL);
     template<class T> T sym(const char* key) {
         auto f=so?dlsym(so,key):nullptr;
         check(f!=nullptr,S("NNAPI unavailable: ")+key);
         return reinterpret_cast<T>(f);
     }
+#else
+    Handle so=nullptr;
+    template<class T> T sym(const char* key) {
+        throw std::runtime_error(S("NNAPI unavailable on Windows: ")+key);
+    }
+#endif
 #define PROC(name,...) using name##Fn=int(*)(__VA_ARGS__); name##Fn name=sym<name##Fn>("ANeuralNetworks" #name)
     PROC(_getDeviceCount,uint32_t*);
     PROC(_getDevice,uint32_t,Handle*);

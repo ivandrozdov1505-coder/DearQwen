@@ -10,16 +10,22 @@ inline void ok(int code) {check(code==0,"OpenCL error "+std::to_string(code));}
 struct Api {
     H lib=nullptr;
     static H library(){
+#if !defined(_WIN32)
         for(auto path:{"libOpenCL.so","/vendor/lib64/libOpenCL.so",
                        "/vendor/lib64/libOpenCL_adreno.so","libOpenCL.so.1"})
             if(H p=dlopen(path,RTLD_NOW|RTLD_LOCAL)) return p;
+#endif
         throw std::runtime_error("OpenCL library unavailable");
     }
     template<class T> T symbol(const char* name){
+#if !defined(_WIN32)
         if(!lib) lib=library();
         auto f=dlsym(lib,name);
         check(f!=nullptr,S("missing ")+name);
         return reinterpret_cast<T>(f);
+#else
+        throw std::runtime_error(S("OpenCL unavailable on Windows: ")+name);
+#endif
     }
 #define CL(ret,name,...) using name##Fn=ret(*)(__VA_ARGS__); name##Fn name=symbol<name##Fn>("cl" #name)
     CL(int,GetPlatformIDs,U,H*,U*);
