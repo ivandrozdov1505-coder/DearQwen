@@ -10,6 +10,7 @@
 #include "sysmon.hpp"
 #include "threadpool.hpp"
 #include "attention_opt.hpp"
+#include "inkling2.hpp"
 
 #include <algorithm>
 #include <array>
@@ -373,6 +374,7 @@ static int extract_json_int(const string& json, const string& key, int def = -1)
 }
 
 struct Engine {
+    unique_ptr<inkling2::InklingEngine> inkling;
     int D, H, R, L, K, N, E, A, F, B, rot, context, pos = 0;
     float offset = 0.f;
     float rope_theta = 1e7f;
@@ -449,6 +451,11 @@ struct Engine {
             acc += chrono::duration<double, milli>(ProfClock::now() - t0).count();
         }
     }
+
+    // Default constructor for Inkling 2 Mini mode (zero Qwen4 allocations).
+    Engine()
+        : D(0), H(0), R(0), L(0), K(0), N(0), E(0), A(0), F(0), B(0), rot(0), context(0),
+          pool(1) {}
 
     // D hidden, H streams, R mix rank, L layers, K routed, N key heads,
     // E recurrent head dimension, A attention heads, F KV heads, B head width.
@@ -2736,6 +2743,17 @@ DQ_EXPORT Engine* sq_new_ex(const int* c, float rope_theta) {
     }
 }
 
+DQ_EXPORT Engine* sq_new_inkling(const int* ic, const float* fc, const uint8_t* sliding_mask) {
+    try {
+        auto* e = new Engine();
+        e->inkling = make_unique<inkling2::InklingEngine>(ic, fc, sliding_mask);
+        return e;
+    } catch (const exception& e) {
+        last_error = e.what();
+        return nullptr;
+    }
+}
+
 DQ_EXPORT void sq_delete(Engine* e) { delete e; }
 
 DQ_EXPORT int sq_add(Engine* e, const char* key, Matrix* m, int ple) {
@@ -2744,12 +2762,26 @@ DQ_EXPORT int sq_add(Engine* e, const char* key, Matrix* m, int ple) {
         check(m->rows > 0 && m->cols > 0 && m->banks > 0, "invalid dimensions");
         size_t count = size_t(m->rows) * size_t(m->cols) * m->banks;
         if (m->bits) {
-            check((m->bits == 2 || m->bits == 8) && m->cols % 64 == 0 &&
-                      m->weights.type == 3 && m->weights.count == count / (32 / m->bits) &&
-                      m->scale.count == count / 64 && m->bias.count == count / 64,
-                  "invalid packing");
+            if (m->bits == 4 && m->scale.type == 4) {
+                check(m->cols % 16 == 0 && m->weights.type == 3 &&
+                          m->weights.count == count / 8 &&
+                          m->scale.count == count / 16 &&
+                          (m->bias.count == 0 || (m->bias.type == 2 && m->bias.count == m->banks)),
+                      "invalid nvfp4 packing");
+            } else {
+                check((m->bits == 2 || m->bits == 4 || m->bits == 8) && m->cols % 64 == 0 &&
+                          m->weights.type == 3 && m->weights.count == count / (32 / m->bits) &&
+                          m->scale.type <= 2 && m->scale.count == count / 64 &&
+                          m->bias.type <= 2 && m->bias.count == count / 64,
+                      "invalid packing");
+            }
         } else {
             check(count == m->weights.count && m->weights.type != 3, "invalid size");
+        }
+        if (e->inkling) {
+            check(!ple && key != nullptr, "invalid inkling tensor key");
+            check(e->inkling->tensors.emplace(key, *m).second, S("duplicate: ") + key);
+            return 0;
         }
         if (ple) e->table.push_back(*m);
         else {
@@ -2763,6 +2795,10 @@ DQ_EXPORT int sq_add(Engine* e, const char* key, Matrix* m, int ple) {
 DQ_EXPORT int sq_tune(Engine* e, int threads, const char* mode) {
     return protect([&] {
         check(e != nullptr, "null engine");
+        if (e->inkling) {
+            e->inkling->tune_ex(threads > 0 ? threads : 0, mode ? mode : "auto", 0, "", false);
+            return 0;
+        }
         e->tune_ex(threads > 0 ? threads : 0, mode ? mode : "auto", 0, "", false);
         return 0;
     });
@@ -2772,6 +2808,12 @@ DQ_EXPORT int sq_tune_ex(Engine* e, int threads, const char* mode, int vram_mb,
                          const char* profile_path, int retune) {
     return protect([&] {
         check(e != nullptr, "null engine");
+        if (e->inkling) {
+            e->inkling->tune_ex(threads > 0 ? threads : 0, mode ? mode : "auto",
+                                vram_mb > 0 ? size_t(vram_mb) : 0,
+                                profile_path ? profile_path : "", retune != 0);
+            return 0;
+        }
         e->tune_ex(threads > 0 ? threads : 0, mode ? mode : "auto", vram_mb > 0 ? size_t(vram_mb) : 0,
                    profile_path ? profile_path : "", retune != 0);
         return 0;
@@ -2781,6 +2823,10 @@ DQ_EXPORT int sq_tune_ex(Engine* e, int threads, const char* mode, int vram_mb,
 DQ_EXPORT int sq_reset(Engine* e) {
     return protect([&] {
         check(e != nullptr, "null engine");
+        if (e->inkling) {
+            e->inkling->reset();
+            return 0;
+        }
         e->reset();
         return 0;
     });
@@ -2789,6 +2835,7 @@ DQ_EXPORT int sq_reset(Engine* e) {
 DQ_EXPORT int sq_snapshot(Engine* e) {
     return protect([&] {
         check(e != nullptr, "null engine");
+        if (e->inkling) return e->inkling->save_snapshot();
         return e->save_snapshot();
     });
 }
@@ -2796,6 +2843,7 @@ DQ_EXPORT int sq_snapshot(Engine* e) {
 DQ_EXPORT int sq_restore(Engine* e) {
     return protect([&] {
         check(e != nullptr, "null engine");
+        if (e->inkling) return e->inkling->restore_snapshot();
         return e->restore_snapshot();
     });
 }
@@ -2803,6 +2851,7 @@ DQ_EXPORT int sq_restore(Engine* e) {
 DQ_EXPORT int sq_relieve_memory(Engine* e) {
     return protect([&] {
         check(e != nullptr, "null engine");
+        if (e->inkling) return e->inkling->relieve_memory();
         return e->relieve_memory();
     });
 }
@@ -2810,6 +2859,7 @@ DQ_EXPORT int sq_relieve_memory(Engine* e) {
 DQ_EXPORT int sq_step(Engine* e, int token, const uint64_t* indices, int predict) {
     return protect([&] {
         check(e != nullptr, "null engine");
+        if (e->inkling) return e->inkling->step_sample(token, predict != 0, 0.f, 1.f, 0, 0);
         return e->step(token, indices, predict != 0);
     });
 }
@@ -2819,6 +2869,9 @@ DQ_EXPORT int sq_step_ex(Engine* e, int token, const uint64_t* indices, int pred
     return protect([&] {
         check(e != nullptr, "null engine");
         SampleParams sp = sanitize_sample(temperature, top_p, top_k, seed);
+        if (e->inkling) {
+            return e->inkling->step_sample(token, predict != 0, sp.temperature, sp.top_p, sp.top_k, sp.seed);
+        }
         if (seed != 0) e->rng_state = seed;
         return e->step_ex(token, indices, predict != 0, sp);
     });
@@ -2831,6 +2884,10 @@ DQ_EXPORT int sq_prefill(Engine* e, const int* tokens, const uint64_t* indices, 
         check(count >= 0, "negative count");
         if (count > 0) check(tokens != nullptr, "null tokens");
         SampleParams sp = sanitize_sample(temperature, top_p, top_k, seed);
+        if (e->inkling) {
+            return e->inkling->prefill_sample(tokens, count, predict_last != 0,
+                                              sp.temperature, sp.top_p, sp.top_k, sp.seed);
+        }
         if (seed != 0) e->rng_state = seed;
         return e->prefill_ex(tokens, indices, count, predict_last != 0, sp);
     });
@@ -2839,7 +2896,7 @@ DQ_EXPORT int sq_prefill(Engine* e, const int* tokens, const uint64_t* indices, 
 DQ_EXPORT int sq_stats(Engine* e, char* buf, int buf_len) {
     return protect([&] {
         check(e != nullptr, "null engine");
-        S s = e->stats_json();
+        S s = e->inkling ? e->inkling->stats_json() : e->stats_json();
         if (!buf || buf_len <= 0) return int(s.size());
         size_t n = std::min(s.size(), size_t(buf_len - 1));
         std::memcpy(buf, s.data(), n);

@@ -1,6 +1,6 @@
 CXXFLAGS ?= -O3 -std=c++20 -Wall -Wextra -pthread -fPIC -ffp-contract=fast
 EXTRA_OBJS =
-CORE_HEADERS = src/dearqwen.cpp src/nnapi.hpp src/math.hpp src/opencl.hpp src/cpu_features.hpp src/threadpool.hpp src/sysmon.hpp src/attention_opt.hpp
+CORE_HEADERS = src/dearqwen.cpp src/nnapi.hpp src/math.hpp src/opencl.hpp src/cpu_features.hpp src/threadpool.hpp src/sysmon.hpp src/attention_opt.hpp src/inkling2.hpp
 SHADERS = src/shaders/q8_matvec.comp src/shaders/q2_matvec.comp src/shaders/q8_gemm.comp src/shaders/q2_gemm.comp src/shaders/fused_ops.comp
 
 ifeq ($(shell uname -m),aarch64)
