@@ -36,6 +36,7 @@ def native():
         ('error', C.c_char_p, []),
         ('new', P, [C.POINTER(I)]),
         ('new_ex', P, [C.POINTER(I), F]),
+        ('new_inkling', P, [C.POINTER(I), C.POINTER(F), C.POINTER(C.c_uint8)]),
         ('delete', None, [P]),
         ('add', I, [P, C.c_char_p, C.POINTER(Matrix), I]),
         ('tune', I, [P, I, C.c_char_p]),
@@ -77,10 +78,35 @@ def primes(base):
     return result
 
 
+_CANON_REPLACEMENTS = (
+    ('.ple.ple_embedding.', '.ple.'),
+    ('.mlp.experts.', '.mlp.switch_mlp.'),
+    ('message_queries', 'message_input.query'),
+    ('.attn_sconv.conv.', '.post_attention_convolution.conv1d.'),
+    ('.mlp_sconv.conv.', '.post_mlp_convolution.conv1d.'),
+    ('.k_sconv.conv.', '.k_sconv.conv1d.'),
+    ('.v_sconv.conv.', '.v_sconv.conv1d.'),
+    ('.controllers.attn.', '.q_message_gate.'),
+    ('.controllers.k.', '.k_message_gate.'),
+    ('.controllers.v.', '.v_message_gate.'),
+    ('.controllers.mlp.', '.mlp_message_gate.'),
+    ('.down_weight', '.down_proj.weight'),
+    ('.forget_weight', '.forget_gate_proj.weight'),
+    ('.gain_weight', '.message_gate_proj.weight'),
+    ('.mlp.gate_weight', '.mlp.gate.weight'),
+    ('.mlp.e_score_correction_bias', '.mlp.gate.e_score_correction_bias'),
+    ('.self_attn.q_l2_clip.scale', '.self_attn.q_scale'),
+    ('.self_attn.rel_l2_clip.scale', '.self_attn.rel_scale'),
+    ('.self_attn.rel_logits_proj.proj', '.self_attn.rel_proj'),
+)
+
+
 def canonical(key):
     for prefix in ('model.language_model.', 'language_model.', 'model.'):
         key = key.removeprefix(prefix)
-    return key.replace('.mlp.experts.', '.mlp.switch_mlp.').replace('.ple.ple_embedding.', '.ple.')
+    for old, new in _CANON_REPLACEMENTS:
+        key = key.replace(old, new)
+    return key
 
 
 def read_header(file):
@@ -92,9 +118,88 @@ def read_header(file):
     return length + 8, header
 
 
+_INKLING_MODEL_TYPES = ('inkling2_loop', 'inkling2', 'inkling2_loop_text', 'inkling2_mini')
+
+
 def parse_model_spec(config, *, tiny=False):
-    """Extensible config parser supporting Qwen4-35B-A3B and future Inkling 2 Mini layouts."""
+    """Extensible config parser supporting Qwen4-35B-A3B and Inkling 2 Mini layouts."""
     c = config.get('text_config', config)
+    model_type = str(c.get('model_type', config.get('model_type', 'qwen4_moe')))
+    mt_low = model_type.lower()
+    is_inkling = mt_low in _INKLING_MODEL_TYPES or 'inkling' in mt_low
+
+    if is_inkling:
+        hidden = int(c['hidden_size'])
+        layers = int(c['num_hidden_layers'])
+        loop_cfg = c.get('loop_config') or {}
+        loop_start = int(c.get('loop_layer_index_start', loop_cfg.get('core_start', 6 if layers >= 18 else 0)))
+        loop_end = int(c.get('loop_layer_index_end', loop_cfg.get('core_end', 18 if layers >= 18 else 0)))
+        loop_passes = int(c.get('loop_num_passes', loop_cfg.get('num_passes', 3 if loop_end > loop_start else 1)))
+        loop_gate_rank = int(c.get('loop_gate_rank', loop_cfg.get('gate_rank', 64)))
+        attn_heads = int(c['num_attention_heads'])
+        kv_heads = int(c['num_key_value_heads'])
+        head_dim = int(c['head_dim'])
+        sliding_window = int(c.get('sliding_window_size', c.get('sliding_window', 1024)))
+        d_rel = int(c.get('d_rel', 16))
+        rel_extent = int(c.get('rel_extent', 1024))
+        log_scaling_n_floor = int(c.get('log_scaling_n_floor', 8192))
+        n_layers_per_block = int(c.get('n_layers_per_attn_res_block', 6))
+        conv_kernel = int(c.get('conv_kernel_size', c.get('sconv_kernel_size', 4)))
+        top_k = int(c.get('num_experts_per_tok', 8))
+        n_experts = int(c.get('n_routed_experts', c.get('num_local_experts', c.get('num_experts', 128))))
+        vocab_size = int(c['vocab_size'])
+        unpadded_vocab = int(c.get('unpadded_vocab_size', vocab_size))
+        ctx = int(c.get('max_position_embeddings', 4096))
+
+        if 'local_layer_ids' in c and c['local_layer_ids'] is not None:
+            local_set = set(int(x) for x in c['local_layer_ids'])
+            sliding_mask = [1 if i in local_set else 0 for i in range(layers)]
+        elif 'layer_types' in c and isinstance(c['layer_types'], list) and len(c['layer_types']) == layers:
+            sliding_mask = [1 if 'sliding' in str(lt).lower() else 0 for lt in c['layer_types']]
+        else:
+            sliding_mask = [1 if (i + 1) % 6 != 0 else 0 for i in range(layers)]
+
+        ints = [
+            hidden, layers, loop_start, loop_end, loop_passes, loop_gate_rank,
+            attn_heads, kv_heads, head_dim, sliding_window, d_rel, rel_extent,
+            log_scaling_n_floor, n_layers_per_block, conv_kernel, top_k,
+            n_experts, unpadded_vocab, ctx,
+        ]
+        floats = [
+            float(c.get('rms_norm_eps', 1e-6)),
+            float(c.get('log_scaling_alpha', 0.1)),
+            float(c.get('qk_l2_clip_threshold', 22.627416997969522)),
+            float(c.get('rel_l2_clip_threshold', 8.0)),
+            float(c.get('route_scale', c.get('routed_scaling_factor', 8.0))),
+            float(c.get('mlp_gate_softcap', 4.0)),
+            float(c.get('mlp_up_softcap', 25.0)),
+            float(c.get('final_logit_softcapping', c.get('final_logit_softcap', 30.0))),
+        ]
+        partial = c.get('partial_rotary_factor', 1.0)
+        rot = int(head_dim * partial)
+        if rot % 2:
+            rot -= 1
+        dims = [hidden, 1, 0, layers, top_k, 0, 0, attn_heads, kv_heads, head_dim]
+        rope_params = c.get('rope_parameters', {})
+        rope_theta = float(rope_params.get('rope_theta', c.get('rope_theta', 1e7)))
+        eos = c.get('eos_token_id', config.get('eos_token_id', 200006))
+        return {
+            'family': 'inkling2',
+            'dims': dims,
+            'ints': ints,
+            'floats': floats,
+            'sliding_mask': sliding_mask,
+            'rot': rot,
+            'rope_theta': rope_theta,
+            'vocab_size': vocab_size,
+            'unpadded_vocab_size': unpadded_vocab,
+            'eos': eos,
+            'seed': c.get('seed', 1234),
+            'ngram_vocab_size_base': c.get('ngram_vocab_size_base', 10000000),
+            'ple_layer_ids': [],
+            'model_type': model_type,
+        }
+
     hidden = c['hidden_size']
     layers = c['num_hidden_layers']
     hc_count = c.get('hc_count', 1)
@@ -117,13 +222,13 @@ def parse_model_spec(config, *, tiny=False):
                     and c.get('vocab_size') == 248320
                     and ple_ids == [2]
                     and num_experts == 256)
-        is_inkling = 'inkling' in str(c.get('model_type', config.get('model_type', ''))).lower()
-        if not (is_qwen4 or is_inkling):
+        if not is_qwen4:
             raise ValueError('expected Qwen4-35B-A3B or Inkling 2 Mini text_config')
     rot = int(head_dim * partial)
     if rot % 2:
         rot -= 1
     return {
+        'family': 'qwen4',
         'dims': dims,
         'rot': rot,
         'rope_theta': rope_theta,
@@ -132,13 +237,38 @@ def parse_model_spec(config, *, tiny=False):
         'seed': c.get('seed', 1234),
         'ngram_vocab_size_base': c.get('ngram_vocab_size_base', 10000000),
         'ple_layer_ids': ple_ids,
-        'model_type': c.get('model_type', config.get('model_type', 'qwen4_moe')),
+        'model_type': model_type,
     }
+
+
+_KEEP_PREFIXES = (
+    'embed_tokens.',
+    'embed_norm.',
+    'layers.',
+    'hyper_connection_mixer.',
+    'final_input.',
+    'message_input.',
+    'lm_head.',
+    'norm.',
+)
+_SKIP_SUFFIXES = ('.scales', '.biases', '.weight_scale', '.weight_scale_2', '.global_scale')
+_DTYPES = ('BF16', 'F16', 'F32', 'U32', 'U8')
+
+
+def _read_floats(arr):
+    if arr.type == 2:
+        return list(struct.unpack_from('<' + str(arr.count) + 'f', C.string_at(arr.p, arr.count * 4)))
+    if arr.type == 1:
+        return list(struct.unpack_from('<' + str(arr.count) + 'e', C.string_at(arr.p, arr.count * 2)))
+    if arr.type == 0:
+        raw = struct.unpack_from('<' + str(arr.count) + 'H', C.string_at(arr.p, arr.count * 2))
+        return [struct.unpack('<f', struct.pack('<I', v << 16))[0] for v in raw]
+    raise ValueError(f'expected float scale array, got type {arr.type}')
 
 
 class Weights:
     def __init__(self, directory):
-        self.maps, self.items, self.buffers = [], {}, {}
+        self.maps, self.items, self.buffers, self._owned_bufs = [], {}, {}, []
         for file in sorted(Path(directory).glob('*.safetensors')):
             with file.open('rb') as f:
                 start, header = read_header(f)
@@ -147,7 +277,7 @@ class Weights:
                 ptr = C.addressof(C.c_char.from_buffer(mm))
             for raw, info in header.items():
                 key = canonical(raw)
-                if not key.startswith(('embed_tokens.', 'layers.', 'hyper_connection_mixer.', 'lm_head.', 'norm.')):
+                if not key.startswith(_KEEP_PREFIXES):
                     continue
                 shape = info['shape']
                 a, b = info['data_offsets']
@@ -158,10 +288,11 @@ class Weights:
                     if b - a in (24, 128):
                         self.buffers[key.split('.')[-1]] = struct.unpack_from('<' + 'q' * ((b - a) // 8), mm, start + a)
                     continue
-                if dtype not in ('BF16', 'F16', 'F32', 'U32'):
+                if dtype not in _DTYPES:
                     raise ValueError(f'{raw}: unsupported type {dtype}')
-                typ = ('BF16', 'F16', 'F32', 'U32').index(dtype)
-                if not all(type(d) is int and 0 < d < 2**31 for d in shape) or math.prod(shape) * (2 if typ < 2 else 4) != b - a:
+                typ = _DTYPES.index(dtype)
+                elem_size = 1 if typ == 4 else (2 if typ < 2 else 4)
+                if not all(type(d) is int and 0 < d < 2**31 for d in shape) or math.prod(shape) * elem_size != b - a:
                     raise ValueError('invalid shape: ' + raw)
                 if key in self.items:
                     raise ValueError('duplicate: ' + key)
@@ -175,12 +306,37 @@ class Weights:
         if not self.items:
             raise ValueError('no language tensors in ' + str(directory))
 
+    def _nvfp4_global_scale(self, name, banks):
+        if name + '.weight_scale_2' in self.items:
+            _, g2 = self.items[name + '.weight_scale_2']
+            if g2.type == 2 and g2.count == banks:
+                return Array(g2.p, banks, 2)
+            vals = _read_floats(g2)
+            if len(vals) == 1 and banks > 1:
+                vals = vals * banks
+            elif len(vals) != banks:
+                raise ValueError(f'weight_scale_2 size mismatch for {name}: {len(vals)} != {banks}')
+            buf = (C.c_float * banks)(*vals)
+            self._owned_bufs.append(buf)
+            return Array(C.addressof(buf), banks, 2)
+        if name + '.global_scale' in self.items:
+            _, g2 = self.items[name + '.global_scale']
+            vals = [v / 2688.0 for v in _read_floats(g2)]
+            if len(vals) == 1 and banks > 1:
+                vals = vals * banks
+            elif len(vals) != banks:
+                raise ValueError(f'global_scale size mismatch for {name}: {len(vals)} != {banks}')
+            buf = (C.c_float * banks)(*vals)
+            self._owned_bufs.append(buf)
+            return Array(C.addressof(buf), banks, 2)
+        return Array()
+
     def matrices(self):
         def natural(k):
             return [int(a) if a.isdigit() else a for a in re.split(r'(\d+)', k)]
 
         for key in sorted(self.items, key=natural):
-            if key.endswith(('.scales', '.biases', '.weight_scale')):
+            if key.endswith(_SKIP_SUFFIXES):
                 continue
             name = key.removesuffix('.weight')
             dims, w = self.items[key]
@@ -191,14 +347,29 @@ class Weights:
             bits = 0
             scale, bias = Array(), Array()
             if w.type == 3:
+                if name + '.scales' not in self.items:
+                    raise ValueError('missing scales: ' + key)
                 gs, scale = self.items[name + '.scales']
-                gb, bias = self.items[name + '.biases']
-                if gs != gb or dims[:-1] != gs[:-1] or max(scale.type, bias.type) > 2:
-                    raise ValueError('affine shape: ' + key)
-                cols = gs[-1] * 64
-                bits = dims[-1] * 32 // cols
-                if bits not in (2, 8) or dims[-1] * 32 != bits * cols:
-                    raise ValueError('expected 2/8 bits, group 64: ' + key)
+                if scale.type == 4:
+                    # NVFP4 group-16 (U8 FP8 E4M3 scales + optional FP32 global scale)
+                    if dims[:-1] != gs[:-1]:
+                        raise ValueError('nvfp4 scale shape: ' + key)
+                    cols = gs[-1] * 16
+                    bits = 4
+                    if dims[-1] * 8 != cols:
+                        raise ValueError('expected nvfp4 4 bits, group 16: ' + key)
+                    bias = self._nvfp4_global_scale(name, banks)
+                else:
+                    # MLX affine group-64
+                    if name + '.biases' not in self.items:
+                        raise ValueError('missing biases: ' + key)
+                    gb, bias = self.items[name + '.biases']
+                    if gs != gb or dims[:-1] != gs[:-1] or max(scale.type, bias.type) > 2:
+                        raise ValueError('affine shape: ' + key)
+                    cols = gs[-1] * 64
+                    bits = dims[-1] * 32 // cols
+                    if bits not in (2, 4, 8) or dims[-1] * 32 != bits * cols:
+                        raise ValueError('expected 2/4/8 bits, group 64: ' + key)
             if ple:
                 rows, banks = rows * banks, 1
             if max(rows, cols) >= 2**31:
@@ -212,7 +383,7 @@ class Weights:
                 break
         else:
             return 0
-        if data.type == 3:
+        if data.type >= 3:
             raise ValueError('packed norm')
         fmt = ('H', 'e', 'f')[data.type]
         values = struct.unpack_from('<' + str(data.count) + fmt, C.string_at(data.p, data.count * struct.calcsize(fmt)))
@@ -227,8 +398,9 @@ class Engine:
     def __init__(self, directory, ctx=4096, mode='auto', threads=0, *,
                  tiny=False, vram_mb=0, retune=False, tuning_path=None):
         directory = Path(directory)
-        config = json.loads((directory / 'config.json').read_text())
+        config = json.loads((directory / 'config.json').read_text(encoding='utf-8'))
         self.spec = parse_model_spec(config, tiny=tiny)
+        self.family = self.spec.get('family', 'qwen4')
         if not 1 <= ctx <= 16384 or not 0 <= threads <= 16:
             raise ValueError('ctx 1..16384, threads 0..16')
         self.ctx = ctx
@@ -236,30 +408,51 @@ class Engine:
         if isinstance(self.eos, list):
             self.eos = self.eos[0]
         self.weights = Weights(directory)
-        buffers = self.weights.buffers
-        self.mult = buffers.get('layer_multipliers', multipliers(self.spec['seed'], self.spec['vocab_size']))
-        self.sizes = buffers.get('ngram_heads_vocab_sizes', primes(self.spec['ngram_vocab_size_base']))
-        self.offsets = buffers.get('ngram_heads_offsets', [sum(self.sizes[:i]) for i in range(16)])
-        if len(self.mult) != 3 or len(self.sizes) != 16 or len(self.offsets) != 16 or min(self.sizes) <= 0:
-            raise ValueError('PLE buffers')
         self.lib = native()
-        args = self.spec['dims'] + [self.spec['rot'], ctx, self.weights.norm_offset()]
-        if hasattr(self.lib, 'sq_new_ex'):
-            self.handle = self.lib.sq_new_ex((I * 13)(*args), F(self.spec['rope_theta']))
+
+        if self.family == 'inkling2':
+            if not hasattr(self.lib, 'sq_new_inkling'):
+                raise RuntimeError('native library lacks sq_new_inkling')
+            ints = list(self.spec['ints'])
+            ints[18] = ctx
+            floats = self.spec['floats']
+            mask = self.spec['sliding_mask']
+            self.handle = self.lib.sq_new_inkling(
+                (I * 19)(*ints),
+                (F * 8)(*floats),
+                (C.c_uint8 * len(mask))(*mask),
+            )
+            if not self.handle:
+                raise ValueError(self.lib.sq_error().decode())
+            self.mult = self.sizes = self.offsets = None
+            self.has_ple = False
+            for name, m, ple in self.weights.matrices():
+                self.check(self.lib.sq_add(self.handle, name.encode(), C.byref(m), 0))
         else:
-            self.handle = self.lib.sq_new((I * 13)(*args))
-        if not self.handle:
-            raise ValueError(self.lib.sq_error().decode())
-        capacity = 0
-        has_ple_weights = False
-        for name, m, ple in self.weights.matrices():
-            if ple:
-                has_ple_weights = True
-                capacity += m.rows
-            self.check(self.lib.sq_add(self.handle, name.encode(), C.byref(m), ple))
-        self.has_ple = has_ple_weights
-        if has_ple_weights and capacity < max(a + b for a, b in zip(self.sizes, self.offsets)):
-            raise ValueError('missing or incomplete PLE table')
+            buffers = self.weights.buffers
+            self.mult = buffers.get('layer_multipliers', multipliers(self.spec['seed'], self.spec['vocab_size']))
+            self.sizes = buffers.get('ngram_heads_vocab_sizes', primes(self.spec['ngram_vocab_size_base']))
+            self.offsets = buffers.get('ngram_heads_offsets', [sum(self.sizes[:i]) for i in range(16)])
+            if len(self.mult) != 3 or len(self.sizes) != 16 or len(self.offsets) != 16 or min(self.sizes) <= 0:
+                raise ValueError('PLE buffers')
+            args = self.spec['dims'] + [self.spec['rot'], ctx, self.weights.norm_offset()]
+            if hasattr(self.lib, 'sq_new_ex'):
+                self.handle = self.lib.sq_new_ex((I * 13)(*args), F(self.spec['rope_theta']))
+            else:
+                self.handle = self.lib.sq_new((I * 13)(*args))
+            if not self.handle:
+                raise ValueError(self.lib.sq_error().decode())
+            capacity = 0
+            has_ple_weights = False
+            for name, m, ple in self.weights.matrices():
+                if ple:
+                    has_ple_weights = True
+                    capacity += m.rows
+                self.check(self.lib.sq_add(self.handle, name.encode(), C.byref(m), ple))
+            self.has_ple = has_ple_weights
+            if has_ple_weights and capacity < max(a + b for a, b in zip(self.sizes, self.offsets)):
+                raise ValueError('missing or incomplete PLE table')
+
         if tuning_path is None:
             tuning_path = '' if tiny else str(Path.home() / '.dearqwen' / 'tuning.json')
         if hasattr(self.lib, 'sq_tune_ex'):
@@ -302,7 +495,10 @@ class Engine:
     def step(self, token, predict=True, *, temperature=0.0, top_p=1.0, top_k=0, seed=0):
         self._validate_sampling(temperature, top_p, top_k)
         saved_ple = (self.prev, self.older)
-        indices = (U * 16)(*self._ple_indices(token))
+        if self.family == 'inkling2':
+            indices = None
+        else:
+            indices = (U * 16)(*self._ple_indices(token))
         try:
             if (temperature > 0.0 or seed) and hasattr(self.lib, 'sq_step_ex'):
                 out = self.check(self.lib.sq_step_ex(
@@ -333,10 +529,13 @@ class Engine:
         n = len(tokens)
         c_tokens = (I * n)(*tokens)
         saved_ple = (self.prev, self.older)
-        all_ids = []
-        for t in tokens:
-            all_ids.extend(self._ple_indices(t))
-        c_ids = (U * (16 * n))(*all_ids)
+        if self.family == 'inkling2':
+            c_ids = None
+        else:
+            all_ids = []
+            for t in tokens:
+                all_ids.extend(self._ple_indices(t))
+            c_ids = (U * (16 * n))(*all_ids)
         try:
             out = self.check(self.lib.sq_prefill(
                 self.handle, c_tokens, c_ids, n, int(bool(predict_last)),
@@ -383,6 +582,7 @@ class Engine:
         if self.handle:
             self.lib.sq_delete(self.handle)
             self.handle = None
+            self.weights._owned_bufs.clear()
             for mm in self.weights.maps:
                 mm.close()
 

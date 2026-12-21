@@ -36,7 +36,23 @@ cd ~/DearQwen && git pull --ff-only && bash vulkan.sh
 - **Мониторинг и OpenCode API:**
   - `/health` возвращает ОЗУ, `VmRSS`, максимальную температуру thermal zone, флаг троттлинга, кэш-рейт Q2/PLE, последние скорости prefill/decode, а также `kv_cache_mb`, `snapshot_pos`, `mem_pressure_events` и `gpu_hc_fused`.
   - Совместимость с OpenCode и строгая валидация запросов (HTTP 400 для `NaN`/`Inf`, некорректных `max_tokens`, переполнения контекста и битых `messages`): `dearqwen-qwen4` и `dearqwen/dearqwen-qwen4`, SSE streaming (немедленный вывод текста с holdback-буфером для `<tool_call`), `temperature`, `top_p`, `top_k`, `seed`, `stop`, `stream_options.include_usage`.
-- **Расширяемость:** `parse_model_spec()` и движок поддерживают произвольное размещение PLE, `hc_count=1` и плотные MLP для будущей поддержки Inkling 2 Mini.
+- **Расширяемость:** `parse_model_spec()` и движок поддерживают произвольное размещение PLE, `hc_count=1`, плотные MLP и архитектуру **Inkling 2 Mini** (`inkling2_loop`, NVFP4 group-16 + Affine Q4 group-64, looped message-passing layers, static/dynamic sconv, relative position bias, sink, SiTU-GLU MoE).
+
+## Inkling 2 Mini
+
+Поддержка `lmstudio-community/Inkling-2-Mini-MLX-4bit` (и раскладки `mlx-community/Inkling-2-Mini-4bit` / HF) в отдельной папке `~/.dearqwen/inkling2-mini` без перезаписи `~/.dearqwen/model`:
+
+```bash
+# Загрузка весов и токенизатора с проверкой SHA-256 и докачкой
+python download.py --model inkling2
+
+# Бенчмарк
+python server.py bench --dir ~/.dearqwen/inkling2-mini
+
+# Конфиг OpenCode (идентификатор модели: dearqwen-inkling2-mini) и запуск сервера
+python server.py config --dir ~/.dearqwen/inkling2-mini --host 192.168.1.50 --ctx 4096
+python server.py serve --dir ~/.dearqwen/inkling2-mini --host 192.168.1.50 --ctx 4096
+```
 
 ## Результаты измерений на Lenovo TB321FU (Snapdragon 8 Gen 3, Adreno 750, Android 17, 16 ГБ ОЗУ, без root)
 

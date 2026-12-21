@@ -13,12 +13,102 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from chat import Tokenizer, compact, parse_calls, prompt
-from engine import Engine
+from engine import Engine, parse_model_spec
 
 MODEL = 'dearqwen-qwen4'
+INKLING_MODEL = 'dearqwen-inkling2-mini'
 ACCEPTED_MODELS = {MODEL, 'dearqwen/' + MODEL}
 HOME = Path.home() / '.dearqwen'
 LOCK = threading.Lock()
+
+
+def model_id(engine=None):
+    return INKLING_MODEL if getattr(engine, 'family', 'qwen4') == 'inkling2' else MODEL
+
+
+def accepted_models(active_model):
+    return {active_model, 'dearqwen/' + active_model}
+
+
+class InklingStreamFilter:
+    """Incremental tag filter for Inkling 2 streaming responses.
+
+    Holds back partial `<|...|>` structural tags, skips `<|content_thinking|>` and
+    `<|content_invoke_tool_json|>` blocks, and streams `<|content_text|>` live.
+    """
+
+    _TAGS = {
+        '<|content_text|>',
+        '<|content_thinking|>',
+        '<|content_invoke_tool_json|>',
+        '<|end_message|>',
+        '<|message_model|>',
+        '<|content_model_end_sampling|>',
+    }
+
+    def __init__(self):
+        self.mode = 'idle'
+        self.buf = ''
+        self.saw_tag = False
+
+    def feed(self, piece):
+        if not piece:
+            return ''
+        self.buf += piece
+        out = []
+        while self.buf:
+            idx = self.buf.find('<|')
+            if idx == -1:
+                if self.mode == 'text':
+                    if self.buf.endswith('<'):
+                        if len(self.buf) > 1:
+                            out.append(self.buf[:-1])
+                            self.buf = '<'
+                        break
+                    out.append(self.buf)
+                    self.buf = ''
+                elif self.mode == 'skip':
+                    self.buf = '<' if self.buf.endswith('<') else ''
+                else:
+                    # Wait in idle in case this is a tool NAME preceding <|content_invoke_tool_json|>.
+                    break
+                break
+            if idx > 0:
+                if self.mode == 'text':
+                    out.append(self.buf[:idx])
+                self.buf = self.buf[idx:]
+            end = self.buf.find('|>')
+            if end == -1:
+                # Incomplete tag — hold back until closing |> arrives (cap runaway buffers).
+                if len(self.buf) > 64:
+                    if self.mode == 'text':
+                        out.append(self.buf)
+                    self.buf = ''
+                break
+            tag = self.buf[:end + 2]
+            if tag in self._TAGS:
+                self.saw_tag = True
+                self.buf = self.buf[end + 2:]
+                if tag == '<|content_text|>':
+                    self.mode = 'text'
+                elif tag in ('<|content_thinking|>', '<|content_invoke_tool_json|>'):
+                    self.mode = 'skip'
+                else:
+                    self.mode = 'idle'
+            else:
+                if self.mode == 'text':
+                    out.append(tag)
+                self.buf = self.buf[end + 2:]
+        return ''.join(out)
+
+    def flush(self):
+        rem = self.buf
+        self.buf = ''
+        if self.mode == 'text':
+            return rem
+        if self.mode == 'idle' and not self.saw_tag and '<|' not in rem:
+            return rem
+        return ''
 
 
 def api_key():
@@ -42,10 +132,11 @@ def address(host):
     raise ValueError('use loopback or a specific private LAN IPv4')
 
 
-def provider(host, port, ctx):
+def provider(host, port, ctx, model=MODEL):
+    display = 'Inkling 2 Mini' if model == INKLING_MODEL else 'Qwen4 35B A3B'
     return {
         '$schema': 'https://opencode.ai/config.json',
-        'model': 'dearqwen/' + MODEL,
+        'model': 'dearqwen/' + model,
         'providers': {
             'dearqwen': {
                 'name': 'DearQwen',
@@ -53,8 +144,8 @@ def provider(host, port, ctx):
                 'package': '@opencode/ai/providers/openai-compatible',
                 'settings': {'baseURL': f'http://{address(host)}:{port}/v1', 'headerTimeout': 900000},
                 'models': {
-                    MODEL: {
-                        'name': 'Qwen4 35B A3B',
+                    model: {
+                        'name': display,
                         'limit': {'context': ctx, 'output': min(ctx // 4, 2048)},
                         'capabilities': {'tools': True, 'input': ['text'], 'output': ['text']},
                     }
@@ -185,6 +276,9 @@ class Handler(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(45)
 
+    def _active_model(self):
+        return getattr(self.server, 'model', model_id(getattr(self.server, 'engine', None)))
+
     def response(self, status, obj):
         body = compact(obj).encode()
         self.send_response(status)
@@ -207,7 +301,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized():
             return
         if self.path == '/v1/models':
-            self.response(200, {'object': 'list', 'data': [{'id': MODEL, 'object': 'model', 'owned_by': 'local'}]})
+            active = self._active_model()
+            self.response(200, {'object': 'list', 'data': [{'id': active, 'object': 'model', 'owned_by': 'local'}]})
         elif self.path == '/health':
             info = {'status': 'busy' if LOCK.locked() else 'ok'}
             if hasattr(self.server.engine, 'stats'):
@@ -235,7 +330,7 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(n))
             if not isinstance(data, dict):
                 return self.error(400, 'JSON object required')
-            if data.get('model') not in ACCEPTED_MODELS:
+            if data.get('model') not in accepted_models(self._active_model()):
                 return self.error(404, 'unknown model')
             self.chat(data)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
@@ -288,6 +383,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def chat(self, data):
         tok, engine = self.server.tokenizer, self.server.engine
+        family = getattr(tok, 'family', getattr(engine, 'family', 'qwen4'))
+        active_model = self._active_model()
         messages = data.get('messages')
         if not isinstance(messages, list) or not messages:
             raise ValueError('messages must be a non-empty list')
@@ -316,11 +413,11 @@ class Handler(BaseHTTPRequestHandler):
         raw_max = data['max_completion_tokens'] if data.get('max_completion_tokens') is not None else data.get('max_tokens', 512)
         max_tokens = self._validate_int(raw_max, 512, 'max_tokens', minimum=1)
 
-        ids = tok.encode(prompt(messages, tools))
+        ids = tok.encode(prompt(messages, tools, family=family))
         if not ids or len(ids) >= engine.ctx:
             raise ValueError(f'prompt {len(ids)} tokens exceeds context {engine.ctx}')
         budget = min(max_tokens, engine.ctx - len(ids))
-        meta = {'id': 'chatcmpl-' + secrets.token_hex(10), 'model': MODEL, 'created': int(time.time())}
+        meta = {'id': 'chatcmpl-' + secrets.token_hex(10), 'model': active_model, 'created': int(time.time())}
 
         def chunk(delta, finish=None, usage=None):
             obj = dict(meta, object='chat.completion.chunk',
@@ -350,7 +447,8 @@ class Handler(BaseHTTPRequestHandler):
             checkpointed_sys = False
             if tools and start == 0 and len(ids) >= 2:
                 try:
-                    pre_text = prompt(messages[:1], tools).split('<|im_end|>\n', 1)[0] + '<|im_end|>\n'
+                    delim = '<|end_message|>' if family == 'inkling2' else '<|im_end|>\n'
+                    pre_text = prompt(messages[:1], tools, family=family).split(delim, 1)[0] + delim
                     sys_ids = tok.encode(pre_text)
                 except Exception:
                     sys_ids = []
@@ -372,6 +470,7 @@ class Handler(BaseHTTPRequestHandler):
         holdback = ''
         buffering_tool = False
         TOOL_TAG = '<tool_call'
+        ink_filter = InklingStreamFilter() if family == 'inkling2' else None
 
         for i in range(budget):
             if nxt in tok.stop:
@@ -392,7 +491,11 @@ class Handler(BaseHTTPRequestHandler):
                 if hit:
                     break
             if self.streaming and piece:
-                if not tools:
+                if ink_filter is not None:
+                    emitted = ink_filter.feed(piece)
+                    if emitted:
+                        chunk({'content': emitted})
+                elif not tools:
                     chunk({'content': piece})
                 elif not buffering_tool:
                     holdback += piece
@@ -412,7 +515,11 @@ class Handler(BaseHTTPRequestHandler):
         tail = decoder.decode(b'', final=True)
         text += tail
         calls = []
-        if tools:
+        if family == 'inkling2':
+            text, calls = parse_calls(text, tools, family='inkling2')
+            if calls:
+                reason = 'tool_calls'
+        elif tools:
             if buffering_tool:
                 _, calls = parse_calls(holdback + tail, tools)
                 if calls:
@@ -428,7 +535,11 @@ class Handler(BaseHTTPRequestHandler):
         usage = {'prompt_tokens': len(ids), 'completion_tokens': completion_tokens,
                  'total_tokens': len(ids) + completion_tokens}
         if self.streaming:
-            if tools and not buffering_tool and (holdback or tail):
+            if ink_filter is not None:
+                rem = ink_filter.feed(tail) + ink_filter.flush()
+                if rem:
+                    chunk({'content': rem})
+            elif tools and not buffering_tool and (holdback or tail):
                 rem = holdback + tail
                 if rem:
                     chunk({'content': rem})
@@ -463,7 +574,15 @@ def main():
     if args.decode_tokens < 1:
         parser.error('--decode-tokens must be >= 1')
     if args.command == 'config':
-        print(json.dumps(provider(args.host, args.port, args.ctx), indent=2))
+        active = MODEL
+        cfg_path = args.dir / 'config.json'
+        if cfg_path.exists():
+            try:
+                spec = parse_model_spec(json.loads(cfg_path.read_text(encoding='utf-8')))
+                active = INKLING_MODEL if spec.get('family') == 'inkling2' else MODEL
+            except Exception:
+                pass
+        print(json.dumps(provider(args.host, args.port, args.ctx, model=active), indent=2))
         return
     if args.command == 'key':
         print(api_key())
@@ -474,11 +593,14 @@ def main():
     try:
         # Force every layer and lm_head to run before advertising readiness.
         t = time.monotonic()
-        token = engine.step(tokenizer.extra['<|im_start|>'])
+        warmup = tokenizer.extra.get('<|im_start|>')
+        if warmup is None:
+            warmup = tokenizer.extra.get('<|message_user|>', 0)
+        token = engine.step(warmup)
         print(f'First step: {time.monotonic() - t:.2f}s, predicted token {token}', file=sys.stderr)
         engine.reset()
         if args.command == 'bench':
-            ids = tokenizer.encode(prompt([{'role': 'user', 'content': args.prompt}], []))
+            ids = tokenizer.encode(prompt([{'role': 'user', 'content': args.prompt}], [], family=tokenizer.family))
             if args.prompt_tokens > len(ids):
                 ids = (ids * ((args.prompt_tokens // len(ids)) + 1))[:args.prompt_tokens]
             start = time.monotonic()
@@ -513,6 +635,7 @@ def main():
         if args.command == 'serve':
             with LocalServer((args.host, args.port), Handler) as http:
                 http.key, http.engine, http.tokenizer = api_key(), engine, tokenizer
+                http.model = model_id(engine)
                 http.session = Session(engine)
                 print(f'http://{args.host}:{args.port}/v1', flush=True)
                 http.serve_forever()
