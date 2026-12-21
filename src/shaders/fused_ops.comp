@@ -12,8 +12,10 @@ layout(push_constant) uniform Params {
 } pc;
 
 float safe_silu(float x) {
-    float c = clamp(x, -80.0, 80.0);
-    return x / (1.0 + exp(-c));
+    if (isnan(x)) return 0.0;
+    if (x <= -80.0) return 0.0;
+    if (x >= 80.0) return x;
+    return x / (1.0 + exp(-x));
 }
 
 void main() {

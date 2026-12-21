@@ -99,6 +99,8 @@ struct CmdSlot {
 };
 
 struct Runtime {
+    static constexpr uint32_t kMaxDispatchRows = 16384u; // Safe Adreno 750 watchdog chunk cap
+
     VkInstance instance{};
     VkPhysicalDevice physical{};
     VkDevice dev{};
@@ -106,6 +108,11 @@ struct Runtime {
     uint32_t queue_family = 0;
     VkPhysicalDeviceMemoryProperties memory{};
     VkPhysicalDeviceProperties props{};
+    bool device_lost = false;
+
+    Runtime() = default;
+    Runtime(const Runtime&) = delete;
+    Runtime& operator=(const Runtime&) = delete;
 
     VkDescriptorSetLayout mat_layout{};
     VkDescriptorSetLayout fused_layout{};
@@ -150,6 +157,7 @@ struct Runtime {
         size_t byte_len = 0;
     };
     struct ExpertCache {
+        static constexpr size_t kMaxFreqEntries = 16384;
         bool enabled = false;
         size_t capacity_slots = 0;
         size_t slot_bytes = 0;
@@ -157,8 +165,10 @@ struct Runtime {
         std::vector<ExpertSlot> pool;
         std::list<size_t> lru; // front = MRU, back = LRU
         std::unordered_map<uint64_t, std::list<size_t>::iterator> index;
+        std::unordered_map<uint64_t, uint32_t> freq; // 2-hit admission frequency tracker
         uint64_t hits = 0;
         uint64_t misses = 0;
+        uint64_t admission_skips = 0;
     } expert_cache;
 
     uint32_t find_mem_type(uint32_t bits, bool prefer_device_local) const {
@@ -260,8 +270,8 @@ struct Runtime {
                 device_name.c_str(),
                 VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion),
                 max_ssbo / (1024u * 1024u),
-                slab_target_bytes / (1024ull * 1024ull),
-                budget_bytes / (1024ull * 1024ull));
+                slab_target_bytes / (size_t(1024) * 1024),
+                budget_bytes / (size_t(1024) * 1024));
 
         float priority = 1.f;
         VkDeviceQueueCreateInfo qi{};
@@ -396,9 +406,28 @@ struct Runtime {
         }
     }
 
+    void safe_reset_on_error() noexcept {
+        device_lost = true;
+        for (auto& s : slots) {
+            s.in_flight = false;
+        }
+        expert_cache.enabled = false;
+        expert_cache.index.clear();
+        expert_cache.lru.clear();
+        expert_cache.freq.clear();
+        for (auto& slot : expert_cache.pool) {
+            slot.key = UINT64_MAX;
+            slot.gate = GpuMatrix{};
+            slot.up = GpuMatrix{};
+            slot.down = GpuMatrix{};
+        }
+    }
+
     ~Runtime() {
         if (dev) {
-            vkDeviceWaitIdle(dev);
+            if (!device_lost) {
+                (void)vkDeviceWaitIdle(dev);
+            }
             for (auto& s : slots) {
                 if (s.fence) vkDestroyFence(dev, s.fence, nullptr);
             }
@@ -540,7 +569,8 @@ struct Runtime {
     }
 
     GpuMatrix upload_matrix(const Matrix& m, bool allow_chunk = true, bool release_mmap = true) {
-        check((m.bits == 2 || m.bits == 8) && m.banks == 1 && m.cols % 64 == 0,
+        check(!device_lost, "Vulkan device lost");
+        check((m.bits == 2 || m.bits == 8) && m.banks == 1 && m.rows > 0 && m.cols > 0 && m.cols % 64 == 0,
               "Vulkan upload expects packed Q2/Q8 bank=1");
         size_t total_est = estimate_matrix_bytes(m);
         check(can_fit_more(total_est), "GPU budget exceeded");
@@ -556,6 +586,7 @@ struct Runtime {
         const size_t row_total = row_w_bytes + row_f_bytes;
         const size_t max_chunk_bytes = allow_chunk ? (slab_target_bytes / 2) : slab_target_bytes;
         size_t rows_per_chunk = std::max<size_t>(4, (max_chunk_bytes / std::max<size_t>(1, row_total)) & ~size_t(3));
+        if (rows_per_chunk > kMaxDispatchRows) rows_per_chunk = kMaxDispatchRows;
         if (rows_per_chunk > size_t(m.rows)) rows_per_chunk = size_t(m.rows);
 
         for (size_t r = 0; r < size_t(m.rows); r += rows_per_chunk) {
@@ -614,6 +645,10 @@ struct Runtime {
         expert_cache.pool.resize(nslots);
         expert_cache.lru.clear();
         expert_cache.index.clear();
+        expert_cache.freq.clear();
+        expert_cache.hits = 0;
+        expert_cache.misses = 0;
+        expert_cache.admission_skips = 0;
         for (size_t i = 0; i < nslots; ++i) {
             expert_cache.pool[i].slab_idx = sidx;
             expert_cache.pool[i].byte_off = i * slot_bytes;
@@ -622,16 +657,77 @@ struct Runtime {
             expert_cache.lru.push_back(i);
         }
         fprintf(stderr, "Vulkan Q2 ExpertCache: %zu slots (%zu MiB)\n",
-                nslots, actual_bytes / (1024ull * 1024ull));
+                nslots, actual_bytes / (size_t(1024) * 1024));
         return true;
     }
 
+    bool expert_cache_contains(uint64_t key) const {
+        if (!expert_cache.enabled) return false;
+        return expert_cache.index.find(key) != expert_cache.index.end();
+    }
+
+    void expert_cache_record_access(uint64_t key) {
+        auto& ec = expert_cache;
+        if (!ec.enabled) return;
+        auto it = ec.freq.find(key);
+        if (it != ec.freq.end()) {
+            if (it->second < UINT32_MAX) ++it->second;
+            return;
+        }
+        if (ec.freq.size() >= ExpertCache::kMaxFreqEntries) {
+            for (auto fit = ec.freq.begin(); fit != ec.freq.end(); ) {
+                fit->second >>= 1;
+                if (fit->second == 0u) fit = ec.freq.erase(fit);
+                else ++fit;
+            }
+            if (ec.freq.size() >= ExpertCache::kMaxFreqEntries) {
+                ec.freq.clear();
+            }
+        }
+        ec.freq.emplace(key, 1u);
+    }
+
+    void trim_expert_cache(size_t keep_slots = 0) {
+        if (!expert_cache.enabled) return;
+        if (expert_cache.index.size() <= keep_slots) return;
+        // Wait for any in-flight GPU work before invalidating cached slots.
+        wait_slot(0);
+        wait_slot(1);
+        if (keep_slots == 0) {
+            expert_cache.index.clear();
+            expert_cache.freq.clear();
+            for (auto& slot : expert_cache.pool) {
+                slot.key = UINT64_MAX;
+                slot.gate = GpuMatrix{};
+                slot.up = GpuMatrix{};
+                slot.down = GpuMatrix{};
+            }
+            return;
+        }
+        // Evict least-recently-used occupied entries from back; MRU slots stay contiguous at front.
+        auto it = expert_cache.lru.rbegin();
+        while (expert_cache.index.size() > keep_slots && it != expert_cache.lru.rend()) {
+            size_t slot_id = *it;
+            ++it;
+            auto& slot = expert_cache.pool[slot_id];
+            if (slot.key != UINT64_MAX) {
+                expert_cache.index.erase(slot.key);
+                slot.key = UINT64_MAX;
+                slot.gate = GpuMatrix{};
+                slot.up = GpuMatrix{};
+                slot.down = GpuMatrix{};
+            }
+        }
+    }
+
     const ExpertSlot* expert_cache_get(uint64_t key, const Matrix& gate, const Matrix& up,
-                                       const Matrix& down, int expert_idx) {
-        if (!expert_cache.enabled) return nullptr;
+                                       const Matrix& down, int expert_idx,
+                                       bool force_admit = false) {
+        if (!expert_cache.enabled || device_lost) return nullptr;
         auto it = expert_cache.index.find(key);
         if (it != expert_cache.index.end()) {
             ++expert_cache.hits;
+            expert_cache_record_access(key);
             size_t slot_id = *it->second;
             expert_cache.lru.erase(it->second);
             expert_cache.lru.push_front(slot_id);
@@ -639,6 +735,23 @@ struct Runtime {
             return &expert_cache.pool[slot_id];
         }
         ++expert_cache.misses;
+        expert_cache_record_access(key);
+        uint32_t seen = 1u;
+        auto fit = expert_cache.freq.find(key);
+        if (fit != expert_cache.freq.end()) seen = fit->second;
+        // 2-hit frequency admission filter: avoid one-hit-wonder LRU thrashing unless forced.
+        if (!force_admit && seen < 2u) {
+            ++expert_cache.admission_skips;
+            return nullptr;
+        }
+        if (expert_idx < 0 || expert_cache.lru.empty() ||
+            gate.bits != 2 || up.bits != 2 || down.bits != 2 ||
+            gate.cols % 64 != 0 || up.cols % 64 != 0 || down.cols % 64 != 0) {
+            return nullptr;
+        }
+        const size_t need_bytes = estimate_matrix_bytes(gate) + estimate_matrix_bytes(up) + estimate_matrix_bytes(down);
+        if (need_bytes > expert_cache.slot_bytes) return nullptr;
+
         // Ensure no in-flight GPU command reads from the slot we are about to overwrite.
         wait_slot(0);
         wait_slot(1);
@@ -686,31 +799,60 @@ struct Runtime {
     }
 
     int acquire_slot() {
+        check(!device_lost, "Vulkan device lost");
         int s = next_slot;
         next_slot ^= 1;
         wait_slot(s);
-        ok(vkResetCommandBuffer(slots[s].cmd, 0));
+        VkResult rc = vkResetCommandBuffer(slots[s].cmd, 0);
+        if (rc != VK_SUCCESS) {
+            safe_reset_on_error();
+            ok(rc);
+        }
         VkCommandBufferBeginInfo begin{};
         begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        ok(vkBeginCommandBuffer(slots[s].cmd, &begin));
+        rc = vkBeginCommandBuffer(slots[s].cmd, &begin);
+        if (rc != VK_SUCCESS) {
+            safe_reset_on_error();
+            ok(rc);
+        }
         return s;
     }
 
     void wait_slot(int s) {
-        if (!slots[s].in_flight) return;
-        ok(vkWaitForFences(dev, 1, &slots[s].fence, VK_TRUE, UINT64_MAX));
-        ok(vkResetFences(dev, 1, &slots[s].fence));
+        if (s < 0 || s >= 2 || !slots[s].in_flight) return;
+        if (device_lost) {
+            slots[s].in_flight = false;
+            throw std::runtime_error("Vulkan device lost");
+        }
+        VkResult rc = vkWaitForFences(dev, 1, &slots[s].fence, VK_TRUE, UINT64_MAX);
+        if (rc != VK_SUCCESS) {
+            safe_reset_on_error();
+            ok(rc);
+        }
+        rc = vkResetFences(dev, 1, &slots[s].fence);
+        if (rc != VK_SUCCESS) {
+            safe_reset_on_error();
+            ok(rc);
+        }
         slots[s].in_flight = false;
     }
 
     void submit_slot(int s) {
-        ok(vkEndCommandBuffer(slots[s].cmd));
+        VkResult rc = vkEndCommandBuffer(slots[s].cmd);
+        if (rc != VK_SUCCESS) {
+            safe_reset_on_error();
+            ok(rc);
+        }
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1;
         si.pCommandBuffers = &slots[s].cmd;
-        ok(vkQueueSubmit(queue, 1, &si, slots[s].fence));
+        rc = vkQueueSubmit(queue, 1, &si, slots[s].fence);
+        if (rc != VK_SUCCESS) {
+            safe_reset_on_error();
+            ok(rc);
+        }
         slots[s].in_flight = true;
     }
 
@@ -726,68 +868,95 @@ struct Runtime {
     void record_matvec(VkCommandBuffer cmd, const GpuMatrix& gm, uint32_t x_off_bytes, uint32_t y_off_bytes) {
         VkPipeline pipe = (gm.bits == 8) ? pipe_q8_mv : pipe_q2_mv;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        const uint32_t w_row_units = gm.cols >> 4u; // Q8: uvec4 (16w); Q2: uint (16w)
+        const uint32_t groups_per_row = gm.cols >> 6u;
+        const uint32_t f_row_units = (gm.factor_mode == 0u) ? groups_per_row : (groups_per_row * 2u);
         for (const auto& ch : gm.chunks) {
+            check(ch.slab_idx < slabs.size(), "invalid slab index");
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mat_pl, 0, 1,
                                     &slabs[ch.slab_idx].dset, 0, nullptr);
-            uint32_t groups = (ch.rows + 3u) / 4u;
-            uint32_t gx = std::min(groups, max_wg_x);
-            uint32_t gy = (groups + gx - 1u) / gx;
-            MatvecPC pc{
-                ch.rows, gm.cols, gx,
-                ch.w_off, ch.f_off,
-                x_off_bytes / 16u,
-                (y_off_bytes / 4u) + ch.row_start,
-                gm.factor_mode
-            };
-            vkCmdPushConstants(cmd, mat_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-            vkCmdDispatch(cmd, gx, gy, 1);
+            for (uint32_t sub_r = 0u; sub_r < ch.rows; sub_r += kMaxDispatchRows) {
+                uint32_t sub_rows = std::min(kMaxDispatchRows, ch.rows - sub_r);
+                uint32_t groups = (sub_rows + 3u) / 4u;
+                uint32_t gx = std::min(groups, max_wg_x);
+                uint32_t gy = (groups + gx - 1u) / gx;
+                check(gy <= max_wg_y, "matvec dispatch exceeds max_wg_y");
+                MatvecPC pc{
+                    sub_rows, gm.cols, gx,
+                    ch.w_off + sub_r * w_row_units,
+                    ch.f_off + sub_r * f_row_units,
+                    x_off_bytes / 16u,
+                    (y_off_bytes / 4u) + ch.row_start + sub_r,
+                    gm.factor_mode
+                };
+                vkCmdPushConstants(cmd, mat_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                vkCmdDispatch(cmd, gx, gy, 1);
+            }
         }
     }
 
     void record_gemm(VkCommandBuffer cmd, const GpuMatrix& gm, uint32_t batch,
                      uint32_t x_off_bytes, uint32_t y_off_bytes) {
+        if (batch == 0u) return;
         VkPipeline pipe = (gm.bits == 8) ? pipe_q8_gemm : pipe_q2_gemm;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         uint32_t gz = (batch + 3u) / 4u;
+        check(gz <= max_wg_z, "GEMM batch exceeds max_wg_z");
+        const uint32_t w_row_units = gm.cols >> 4u;
+        const uint32_t groups_per_row = gm.cols >> 6u;
+        const uint32_t f_row_units = (gm.factor_mode == 0u) ? groups_per_row : (groups_per_row * 2u);
         for (const auto& ch : gm.chunks) {
+            check(ch.slab_idx < slabs.size(), "invalid slab index");
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mat_pl, 0, 1,
                                     &slabs[ch.slab_idx].dset, 0, nullptr);
-            uint32_t groups = (ch.rows + 3u) / 4u;
-            uint32_t gx = std::min(groups, max_wg_x);
-            uint32_t gy = (groups + gx - 1u) / gx;
-            GemmPC pc{
-                ch.rows, gm.cols, gx,
-                ch.w_off, ch.f_off,
-                x_off_bytes / 16u,
-                (y_off_bytes / 4u) + ch.row_start,
-                gm.factor_mode,
-                batch,
-                gm.rows
-            };
-            vkCmdPushConstants(cmd, mat_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-            vkCmdDispatch(cmd, gx, gy, gz);
+            for (uint32_t sub_r = 0u; sub_r < ch.rows; sub_r += kMaxDispatchRows) {
+                uint32_t sub_rows = std::min(kMaxDispatchRows, ch.rows - sub_r);
+                uint32_t groups = (sub_rows + 3u) / 4u;
+                uint32_t gx = std::min(groups, max_wg_x);
+                uint32_t gy = (groups + gx - 1u) / gx;
+                check(gy <= max_wg_y, "GEMM dispatch exceeds max_wg_y");
+                GemmPC pc{
+                    sub_rows, gm.cols, gx,
+                    ch.w_off + sub_r * w_row_units,
+                    ch.f_off + sub_r * f_row_units,
+                    x_off_bytes / 16u,
+                    (y_off_bytes / 4u) + ch.row_start + sub_r,
+                    gm.factor_mode,
+                    batch,
+                    gm.rows
+                };
+                vkCmdPushConstants(cmd, mat_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                vkCmdDispatch(cmd, gx, gy, gz);
+            }
         }
     }
 
     void record_fused(VkCommandBuffer cmd, uint32_t op, uint32_t count,
                       uint32_t a_off_bytes, uint32_t b_off_bytes, float param = 0.f) {
+        if (count == 0u) return;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_fused);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fused_pl, 0, 1,
                                 &fused_dset, 0, nullptr);
-        FusedPC pc{op, count, a_off_bytes / 4u, b_off_bytes / 4u, param};
-        vkCmdPushConstants(cmd, fused_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(cmd, (count + 255u) / 256u, 1, 1);
+        uint32_t max_items = max_wg_x * 256u;
+        for (uint32_t done = 0u; done < count; done += max_items) {
+            uint32_t chunk = std::min(max_items, count - done);
+            FusedPC pc{op, chunk, (a_off_bytes / 4u) + done, (b_off_bytes / 4u) + done, param};
+            vkCmdPushConstants(cmd, fused_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdDispatch(cmd, (chunk + 255u) / 256u, 1, 1);
+        }
     }
 
     // Synchronous single matvec.
     void run_matvec(const GpuMatrix& gm, const float* x, float* y) {
+        check(!device_lost, "Vulkan device lost");
+        check(x != nullptr && y != nullptr, "null matvec buffer");
+        const size_t x_sz = align16(size_t(gm.cols) * 4);
+        const size_t y_sz = align16(size_t(gm.rows) * 4);
+        check(x_sz + y_sz <= scratch_bytes / 2, "Vulkan scratch overflow");
         int s = acquire_slot();
         uint32_t base = uint32_t(slots[s].scratch_base);
-        uint32_t x_sz = uint32_t(align16(size_t(gm.cols) * 4));
-        uint32_t y_sz = uint32_t(align16(size_t(gm.rows) * 4));
-        check(x_sz + y_sz <= slots[s].scratch_cap, "Vulkan scratch overflow");
         std::memcpy(scratch_ptr + base, x, size_t(gm.cols) * 4);
-        record_matvec(slots[s].cmd, gm, base, base + x_sz);
+        record_matvec(slots[s].cmd, gm, base, base + uint32_t(x_sz));
         record_barrier(slots[s].cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
         submit_slot(s);
@@ -800,6 +969,16 @@ struct Runtime {
                                    const std::vector<std::pair<const GpuMatrix*, float*>>& targets) {
         AsyncBatch batch;
         if (targets.empty()) return batch;
+        check(!device_lost, "Vulkan device lost");
+        check(x != nullptr && cols > 0, "invalid multi_matvec input");
+        const size_t half_cap = scratch_bytes / 2;
+        size_t need = align16(size_t(cols) * 4);
+        for (const auto& [gm, dst] : targets) {
+            check(gm != nullptr && dst != nullptr, "null multi_matvec target");
+            check(gm->cols == uint32_t(cols), "multi_matvec cols mismatch");
+            need += align16(size_t(gm->rows) * 4);
+        }
+        check(need <= half_cap, "Vulkan multi scratch overflow");
         int s = acquire_slot();
         batch.slot = s;
         uint32_t base = uint32_t(slots[s].scratch_base);
@@ -807,7 +986,6 @@ struct Runtime {
         std::memcpy(scratch_ptr + base, x, size_t(cols) * 4);
         for (const auto& [gm, dst] : targets) {
             uint32_t y_sz = uint32_t(align16(size_t(gm->rows) * 4));
-            check(cur + y_sz <= slots[s].scratch_cap, "Vulkan multi scratch overflow");
             record_matvec(slots[s].cmd, *gm, base, base + cur);
             batch.copies.push_back({(base + cur) / 4u, {dst, gm->rows}});
             cur += y_sz;
@@ -820,7 +998,14 @@ struct Runtime {
 
     void wait_batch(AsyncBatch& batch) {
         if (!batch.active()) return;
-        wait_slot(batch.slot);
+        int slot = batch.slot;
+        try {
+            wait_slot(slot);
+        } catch (...) {
+            batch.slot = -1;
+            batch.copies.clear();
+            throw;
+        }
         const float* sp = reinterpret_cast<const float*>(scratch_ptr);
         for (const auto& [off_f, dst_cnt] : batch.copies) {
             std::memcpy(dst_cnt.first, sp + off_f, size_t(dst_cnt.second) * 4);
@@ -829,22 +1014,98 @@ struct Runtime {
         batch.copies.clear();
     }
 
+    // Fused Hyper-Connection mix in ONE async command buffer:
+    //   down (u -> z[0..down.rows)) [+ optional inject_opt (u -> inj[0..H)) when down.rows == R]
+    //   -> barrier
+    //   -> fused_ops op=1 (z[i] = silu(z[i] * (1/H)) for i in [0, R))
+    //   -> barrier
+    //   -> up (z[0..R) -> gate_out[0..HD))
+    // Reads back gate_out (size HD) and inject_out (size H, raw logits BEFORE sigmoid).
+    AsyncBatch submit_hc_mix_async(const GpuMatrix& down, const GpuMatrix* inject_opt,
+                                   const GpuMatrix& up, const float* u,
+                                   int HD, int R, int H,
+                                   float* gate_out, float* inject_out) {
+        check(!device_lost, "Vulkan device lost");
+        check(HD > 0 && R > 0 && H > 0, "invalid HC dimensions");
+        check(u != nullptr && gate_out != nullptr, "null HC buffer");
+        check(down.cols == uint32_t(HD), "HC down cols mismatch");
+        check(up.rows == uint32_t(HD) && up.cols == uint32_t(R), "HC up shape mismatch");
+        const bool fused_inject = (down.rows == uint32_t(R + H));
+        check(fused_inject || down.rows == uint32_t(R), "HC down rows mismatch");
+        const bool use_inject_opt = (!fused_inject && inject_opt != nullptr && inject_out != nullptr);
+        if (use_inject_opt) {
+            check(inject_opt->rows == uint32_t(H) && inject_opt->cols == uint32_t(HD),
+                  "HC inject shape mismatch");
+        }
+        if (inject_out != nullptr) {
+            check(fused_inject || use_inject_opt, "HC inject_out requested without inject weights");
+        }
+
+        const size_t u_sz = align16(size_t(HD) * 4);
+        const size_t z_sz = align16(size_t(down.rows) * 4);
+        const size_t inj_sz = use_inject_opt ? align16(size_t(H) * 4) : 0;
+        const size_t g_sz = align16(size_t(HD) * 4);
+        check(u_sz + z_sz + inj_sz + g_sz <= scratch_bytes / 2, "Vulkan HC scratch overflow");
+
+        AsyncBatch batch;
+        int s = acquire_slot();
+        batch.slot = s;
+        const uint32_t base = uint32_t(slots[s].scratch_base);
+        const uint32_t u_off = base;
+        const uint32_t z_off = u_off + uint32_t(u_sz);
+        const uint32_t inj_off = z_off + uint32_t(z_sz);
+        const uint32_t g_off = inj_off + uint32_t(inj_sz);
+        std::memcpy(scratch_ptr + u_off, u, size_t(HD) * 4);
+
+        record_matvec(slots[s].cmd, down, u_off, z_off);
+        if (use_inject_opt) {
+            record_matvec(slots[s].cmd, *inject_opt, u_off, inj_off);
+        }
+        record_barrier(slots[s].cmd,
+                       VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        record_fused(slots[s].cmd, 1u, uint32_t(R), z_off, z_off, 1.0f / float(H));
+        record_barrier(slots[s].cmd,
+                       VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_ACCESS_SHADER_READ_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        record_matvec(slots[s].cmd, up, z_off, g_off);
+        record_barrier(slots[s].cmd,
+                       VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_ACCESS_HOST_READ_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_PIPELINE_STAGE_HOST_BIT);
+
+        batch.copies.push_back({g_off / 4u, {gate_out, uint32_t(HD)}});
+        if (inject_out != nullptr) {
+            uint32_t raw_inj_off_f = fused_inject ? (z_off / 4u + uint32_t(R)) : (inj_off / 4u);
+            batch.copies.push_back({raw_inj_off_f, {inject_out, uint32_t(H)}});
+        }
+        submit_slot(s);
+        return batch;
+    }
+
     // Fused entire SwiGLU expert (gate + up -> silu_mul -> down) in ONE async command buffer!
     AsyncBatch submit_expert_async(const GpuMatrix& gate, const GpuMatrix& up, const GpuMatrix& down,
                                    const float* x, int cols, float* out) {
+        check(!device_lost, "Vulkan device lost");
+        check(x != nullptr && out != nullptr && cols > 0, "invalid expert buffer");
+        const size_t x_sz = align16(size_t(cols) * 4);
+        const size_t g_sz = align16(size_t(gate.rows) * 4);
+        const size_t u_sz = align16(size_t(up.rows) * 4);
+        const size_t y_sz = align16(size_t(down.rows) * 4);
+        check(x_sz + g_sz + u_sz + y_sz <= scratch_bytes / 2, "Vulkan expert scratch overflow");
         AsyncBatch batch;
         int s = acquire_slot();
         batch.slot = s;
         uint32_t base = uint32_t(slots[s].scratch_base);
-        uint32_t x_sz = uint32_t(align16(size_t(cols) * 4));
-        uint32_t g_sz = uint32_t(align16(size_t(gate.rows) * 4));
-        uint32_t u_sz = uint32_t(align16(size_t(up.rows) * 4));
-        uint32_t y_sz = uint32_t(align16(size_t(down.rows) * 4));
-        check(x_sz + g_sz + u_sz + y_sz <= slots[s].scratch_cap, "Vulkan expert scratch overflow");
         uint32_t x_off = base;
-        uint32_t g_off = x_off + x_sz;
-        uint32_t u_off = g_off + g_sz;
-        uint32_t y_off = u_off + u_sz;
+        uint32_t g_off = x_off + uint32_t(x_sz);
+        uint32_t u_off = g_off + uint32_t(g_sz);
+        uint32_t y_off = u_off + uint32_t(u_sz);
         std::memcpy(scratch_ptr + x_off, x, size_t(cols) * 4);
 
         record_matvec(slots[s].cmd, gate, x_off, g_off);
@@ -870,10 +1131,11 @@ struct Runtime {
             run_matvec(gm, X, Y);
             return;
         }
-        size_t half_cap = scratch_bytes / 2;
-        uint32_t x_sz = uint32_t(align16(size_t(batch) * size_t(gm.cols) * 4));
-        uint32_t y_sz = uint32_t(align16(size_t(batch) * size_t(gm.rows) * 4));
-        if (size_t(x_sz) + size_t(y_sz) > half_cap) {
+        check(!device_lost, "Vulkan device lost");
+        const size_t half_cap = scratch_bytes / 2;
+        const size_t x_sz = align16(size_t(batch) * size_t(gm.cols) * 4);
+        const size_t y_sz = align16(size_t(batch) * size_t(gm.rows) * 4);
+        if (x_sz + y_sz > half_cap) {
             int sub = std::max(1, int((half_cap / 2) / std::max<size_t>(1, size_t(gm.rows + gm.cols) * 4)));
             for (int t = 0; t < batch; t += sub) {
                 int n = std::min(sub, batch - t);
@@ -884,7 +1146,7 @@ struct Runtime {
         int s = acquire_slot();
         uint32_t base = uint32_t(slots[s].scratch_base);
         std::memcpy(scratch_ptr + base, X, size_t(batch) * size_t(gm.cols) * 4);
-        record_gemm(slots[s].cmd, gm, uint32_t(batch), base, base + x_sz);
+        record_gemm(slots[s].cmd, gm, uint32_t(batch), base, base + uint32_t(x_sz));
         record_barrier(slots[s].cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
         submit_slot(s);
@@ -900,12 +1162,13 @@ struct Runtime {
             wait_batch(b);
             return;
         }
-        size_t half_cap = scratch_bytes / 2;
-        uint32_t x_sz = uint32_t(align16(size_t(batch) * gate.cols * 4));
-        uint32_t g_sz = uint32_t(align16(size_t(batch) * gate.rows * 4));
-        uint32_t u_sz = uint32_t(align16(size_t(batch) * up.rows * 4));
-        uint32_t y_sz = uint32_t(align16(size_t(batch) * down.rows * 4));
-        if (size_t(x_sz) + size_t(g_sz) + size_t(u_sz) + size_t(y_sz) > half_cap) {
+        check(!device_lost, "Vulkan device lost");
+        const size_t half_cap = scratch_bytes / 2;
+        const size_t x_sz = align16(size_t(batch) * gate.cols * 4);
+        const size_t g_sz = align16(size_t(batch) * gate.rows * 4);
+        const size_t u_sz = align16(size_t(batch) * up.rows * 4);
+        const size_t y_sz = align16(size_t(batch) * down.rows * 4);
+        if (x_sz + g_sz + u_sz + y_sz > half_cap) {
             int half = batch / 2;
             run_expert_gemm(gate, up, down, X, half, Y);
             run_expert_gemm(gate, up, down, X + size_t(half) * gate.cols, batch - half, Y + size_t(half) * down.rows);
@@ -914,9 +1177,9 @@ struct Runtime {
         int s = acquire_slot();
         uint32_t base = uint32_t(slots[s].scratch_base);
         uint32_t x_off = base;
-        uint32_t g_off = x_off + x_sz;
-        uint32_t u_off = g_off + g_sz;
-        uint32_t y_off = u_off + u_sz;
+        uint32_t g_off = x_off + uint32_t(x_sz);
+        uint32_t u_off = g_off + uint32_t(g_sz);
+        uint32_t y_off = u_off + uint32_t(u_sz);
         std::memcpy(scratch_ptr + x_off, X, size_t(batch) * gate.cols * 4);
         record_gemm(slots[s].cmd, gate, uint32_t(batch), x_off, g_off);
         record_gemm(slots[s].cmd, up, uint32_t(batch), x_off, u_off);
@@ -937,13 +1200,15 @@ struct Runtime {
 
     // Convenience: validate fused silu_mul directly on GPU.
     void run_fused_silu_mul(float* gate, const float* up, uint32_t count) {
+        check(!device_lost, "Vulkan device lost");
+        check(gate != nullptr && up != nullptr, "null fused buffer");
+        const size_t sz = align16(size_t(count) * 4);
+        check(sz * 2 <= scratch_bytes / 2, "fused scratch overflow");
         int s = acquire_slot();
         uint32_t base = uint32_t(slots[s].scratch_base);
-        uint32_t sz = uint32_t(align16(size_t(count) * 4));
-        check(sz * 2 <= slots[s].scratch_cap, "fused scratch overflow");
         std::memcpy(scratch_ptr + base, gate, size_t(count) * 4);
         std::memcpy(scratch_ptr + base + sz, up, size_t(count) * 4);
-        record_fused(slots[s].cmd, 0u, count, base, base + sz);
+        record_fused(slots[s].cmd, 0u, count, base, base + uint32_t(sz));
         record_barrier(slots[s].cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
         submit_slot(s);

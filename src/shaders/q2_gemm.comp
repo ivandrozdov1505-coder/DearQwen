@@ -37,6 +37,7 @@ void main() {
     uint base_row = (gl_WorkGroupID.y * pc.grid_x + gl_WorkGroupID.x) * 4u;
     if (base_row >= pc.rows) return;
     uint t_base = gl_WorkGroupID.z * 4u;
+    if (t_base >= pc.batch) return;
     uint lane = gl_LocalInvocationID.x;
     uint cols16 = pc.cols >> 4u;
     uint cols4 = pc.cols >> 2u;
@@ -96,6 +97,7 @@ void main() {
     }
 
     for (uint s = 32u; s > 0u; s >>= 1u) {
+        memoryBarrierShared();
         barrier();
         if (lane < s) {
             for (uint idx = 0u; idx < 16u; ++idx) {

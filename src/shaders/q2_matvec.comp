@@ -122,6 +122,7 @@ void main() {
     partial[3][lane] = acc3;
 
     for (uint s = 32u; s > 0u; s >>= 1u) {
+        memoryBarrierShared();
         barrier();
         if (lane < s) {
             partial[0][lane] += partial[0][lane + s];
