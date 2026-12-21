@@ -14,24 +14,44 @@ cd ~/DearQwen && git pull --ff-only && bash vulkan.sh
 
 - **CPU-ядро (C++20, без сторонних движков):**
   - Автоматическое определение расширений ARM64 (`NEON`, `FP16`, `DOTPROD`/`SDOT`, `I8MM`, `BF16`) через `getauxval`.
-  - Постоянный `ThreadPool` (без накладных расходов fork/join OpenMP).
-  - Специализированные 4-рядные ядра `SDOT` (`vdotq_s32`) для Q2 (без shuffle благодаря deinterleaved квантованию активаций) и Q8 (через `XOR 0x80` с точным алгебраическим вынесением смещения).
-  - Опциональные `I8MM` (`vmmlaq_s32`) 2×2 микро-ядра для пакетного prefill (`src/cpu_i8mm.cpp`).
-  - Кэширование 1D-векторов, предрасчёт RoPE `cos/sin`, FP16 KV-cache (двойная экономия памяти и ПСП), оптимизация Gated DeltaNet с дедупликацией Q/K-норм.
-  - LRU-кэш PLE-строк (4096 записей) и периодический `madvise(MADV_DONTNEED)` — таблица PLE остаётся на накопителе.
+  - Постоянный `ThreadPool` (без накладных расходов fork/join OpenMP) с привязкой к производительным ядрам (`cpu7` 3.30 ГГц + `cpu2-6` 2.96–3.15 ГГц — без A520, которые вдвое снижают ПСП и ломают `drec`).
+  - Специализированные 4-рядные ядра `SDOT` (`vdotq_s32`) для Q2 и Q8 с 4-рядным ILP-конвейером (все 4 аккумулятора `d0..d3` до `vaddvq_s32`) и объединённым `run_multi_sdot_prequant` (один барьер на соседние проекции).
+  - Опциональные `I8MM` (`vmmlaq_s32`) 2×2 микро-ядра для пакетного prefill (`src/cpu_i8mm.cpp`, `prefillChunk=64`).
+  - Кэширование 1D-векторов, предрасчёт RoPE `cos/sin`, оптимизация Gated DeltaNet с дедупликацией Q/K-норм.
+  - Масштабирование длинного контекста (`src/attention_opt.hpp`): предвыделенный head-major FP16 KV-кэш `[kv_head][max_ctx][head_dim]` (без реаллокаций), tiled GQA online-softmax (обработка всех query-голов на KV-голову за один проход, 8× меньше чтений KV из ОЗУ) и параллельный zero-alloc QSA-отбор ключей.
+  - Zero-allocation горячие пути, быстрый векторизованный `fast_sigmoid_f32` (точность `< 1e-4` в `[-80, 80]`), численно безопасные `sigmoid`/`silu`/`softmax`, LRU-кэш PLE-строк (4096 записей), асинхронный `madvise(MADV_WILLNEED)` readahead для выбранных Q2-экспертов и периодический `madvise(MADV_DONTNEED)`.
 - **Vulkan Compute (без root, Adreno 750):**
   - Шейдеры `q8_matvec`, `q2_matvec`, `q8_gemm`, `q2_gemm`, `fused_ops` (строго Vulkan 1.0 / GLSL 450).
-  - 4 строки на workgroup с общим чтением активаций `x`, 2D grid (нет лимита 65535 строк — работает даже для `lm_head` 248320×2048).
+  - 4 строки на workgroup с общим чтением активаций `x`, 2D grid (нет лимита 65535 строк — работает даже для `lm_head` 248320×2048), разбиение чанков до 16384 строк для защиты от GPU watchdog.
   - Slab-аллокатор весов (1 descriptor set на slab до 128 МиБ, автоматическое разбиение больших матриц), компактная упаковка BF16 `scale+bias` в 1 `uint32`.
   - Двойная буферизация командных буферов с `VkFence` (без `vkQueueWaitIdle` на каждый слой).
   - Асинхронное перекрытие CPU/GPU: `in_proj_qkv + in_proj_z` на GPU параллельно с `in_proj_a + in_proj_b` на CPU; `shared_expert` (gate+up → fused `silu_mul` → down в одном command buffer) на GPU параллельно с маршрутизируемыми Q2-экспертами на CPU.
-  - LRU-кэш Q2-экспертов в общей памяти GPU.
-- **Пакетный prefill (`sq_prefill`):** обработка чанками, GEMM-проекции, группировка токенов по ID эксперта MoE.
-- **Автотюнер (`~/.dearqwen/tuning.json`):** сравнение конфигураций (потоки CPU и уровни выгрузки Vulkan 0..3) по реальному end-to-end prefill+decode с учётом бюджета ОЗУ (`MemAvailable` − 3,5 ГиБ).
+  - Fused Hyper-Connection mix на GPU (`submit_hc_mix_async`): `down` (+ опционально `inject`) → `fused_ops` → `up` в одном сабмите (240 → 80 GPU-сабмитов на токен).
+  - 2-hit фильтр допуска по частоте обращений в LRU-кэше Q2-экспертов (защита от вымывания кэша редкими экспертами).
+- **Пакетный prefill (`sq_prefill`), чекпоинтинг и защита от нехватки ОЗУ:**
+  - Обработка чанками, GEMM-проекции, группировка токенов по ID эксперта MoE.
+  - Автоматический prefix checkpointing (`sq_snapshot` / `sq_restore`): мгновенный откат к стабильному префиксу (system/tools или конец промпта) вместо полного сброса KV+DeltaNet; атомарное восстановление сессии при обрыве клиента.
+  - Освобождение памяти (`sq_relieve_memory` + автопроверка каждые 64 токена при `MemAvailable` < 1536 МиБ): тримминг кэшей Q2-экспертов и PLE с `MADV_DONTNEED`.
+- **Автотюнер (`~/.dearqwen/tuning.json`):** сравнение конфигураций (потоки CPU и уровни выгрузки Vulkan 0..4, где tier 1 = только `lm_head`, без вымывания mmap при пробах) по реальному end-to-end prefill+decode с учётом бюджета ОЗУ (`MemAvailable` − 3,5 ГиБ).
 - **Мониторинг и OpenCode API:**
-  - `/health` возвращает ОЗУ, `VmRSS`, максимальную температуру thermal zone, флаг троттлинга, кэш-рейт Q2/PLE и последние скорости prefill/decode.
-  - Совместимость с OpenCode: `dearqwen-qwen4` и `dearqwen/dearqwen-qwen4`, SSE streaming (немедленный вывод текста с holdback-буфером для `<tool_call`), `temperature`, `top_p`, `top_k`, `seed`, `stop`, `stream_options.include_usage`.
+  - `/health` возвращает ОЗУ, `VmRSS`, максимальную температуру thermal zone, флаг троттлинга, кэш-рейт Q2/PLE, последние скорости prefill/decode, а также `kv_cache_mb`, `snapshot_pos`, `mem_pressure_events` и `gpu_hc_fused`.
+  - Совместимость с OpenCode и строгая валидация запросов (HTTP 400 для `NaN`/`Inf`, некорректных `max_tokens`, переполнения контекста и битых `messages`): `dearqwen-qwen4` и `dearqwen/dearqwen-qwen4`, SSE streaming (немедленный вывод текста с holdback-буфером для `<tool_call`), `temperature`, `top_p`, `top_k`, `seed`, `stop`, `stream_options.include_usage`.
 - **Расширяемость:** `parse_model_spec()` и движок поддерживают произвольное размещение PLE, `hc_count=1` и плотные MLP для будущей поддержки Inkling 2 Mini.
+
+## Результаты измерений на Lenovo TB321FU (Snapdragon 8 Gen 3, Adreno 750, Android 17, 16 ГБ ОЗУ, без root)
+
+Модель: `AtomicChat/Qwen4-35B-A3B` (4 шард-файла, ~19 ГБ на UFS). Сборка Clang 21.1.8 (`-Wall -Wextra`) и `glslc 2026.5` — **0 предупреждений, 0 ошибок**; ARM64 `math-test` PASS, `python3 -m unittest discover -s tests -v` **13/13 PASS**, Vulkan `check_vk` **8/8 PASS** на Adreno 750.
+
+| Этап | Prefill 29t | Prefill 128–1024t | Warm Decode | Шаг (ms) | First Step | RSS / Доступно ОЗУ |
+|---|---|---|---|---|---|---|
+| Итерация 1 (baseline, 4T без pinning) | 5.37–5.84 tok/s | 10.33 tok/s (128t) | 4.71–5.08 tok/s | ~195 | 0.85 s | 6.1 / 8.9 ГиБ |
+| Итерация 2 (`cpu7 + cpu2-6`, `chunk=64`) | 19.94–20.35 tok/s | 15.51 tok/s (128t) | 8.95–9.25 tok/s | 107–112 | — | 6.3 / 9.0 ГиБ |
+| Итерация 3 (параллельный `moe()` по экспертам) | 30.13 tok/s | 19.22 (128t) / 21.53 (512t) | **11.13 tok/s** (5T) | **88.9–91.1** | **0.19 s** | 6.3 / 9.1 ГиБ |
+| **Итерация 4** (`advise_willneed`, ILP, `fast_sigmoid_f32`) | **30.74 tok/s** (6T) | **24.40 tok/s** (1024t) | **10.98 tok/s** (6T) | **90.0–92.4** | **0.19 s** | 6.2–8.6 / **9.1–9.9 ГиБ** |
+
+- **Длинный контекст (35B, live TB321FU):** `p=512` — prefill `21.71 tok/s`, decode `7.57 tok/s` (пик `11.02 tok/s`, `acore=1.3 ms`); `p=1024` — prefill `24.40 tok/s`, decode `7.94 tok/s` (пик `10.73 tok/s`, `acore=2.4–2.6 ms`, ~9.9 ГиБ ОЗУ свободно).
+- **Микробенч attention+QSA (`tests/bench_context`, 8T ARM64):** `64: 55.1 us | 512: 277.6 us | 2048: 519.8 us | 4096: 765.9 us | 8192: 507.0 us | 16384: 473.2 us` — отношение `16K / 2K` = **0.91×** (`GQA max RMS = 2.19e-08`, QSA точное совпадение индексов).
+- **Потолок ПСП LPDDR5X (`bw_bench`):** `5T: 47.69 GB/s` (6T `47.23 GB/s`, 7T `30.30 GB/s`, 8T `24.14 GB/s`); `lm_head` Q8 (`248320×2048`): CPU `6T` `13.03 ms` (`43.91 GB/s`), Vulkan Adreno 750 `12.37 ms` (`46.25 GB/s`).
 
 ## Полезные команды
 
@@ -42,7 +62,7 @@ python probe.py
 # Сравнение бэкендов и пересчёт автотюнинга
 python server.py bench --backend cpu
 python server.py bench --backend auto --retune
-python server.py bench --backend auto --prompt-tokens 128
+python server.py bench --backend auto --prompt-tokens 128 --decode-tokens 32
 
 # Запуск сервера для OpenCode по Wi-Fi
 python server.py key
@@ -52,7 +72,7 @@ python server.py serve --host 192.168.1.50 --ctx 4096
 
 ## QNN / Hexagon NPU без root
 
-На Android 17 без root прямой доступ к Hexagon через QNN/HTP обычно ограничен SELinux-политиками и linker namespace для `/vendor/lib64/libQnnHtp*.so` и `/dev/fastrpc-cdsp`. Команда `python probe.py` проверяет наличие и права доступа к `/dev/fastrpc-cdsp`, а также пользовательскую папку `~/.dearqwen/qnn/`.
+На Lenovo TB321FU (Android 17, без root) прямой доступ к Hexagon через QNN/HTP заблокирован системой: `/dev/fastrpc*` отсутствует, `/dev/adsprpc-smd` доступен только для чтения (`system:system`, `0664`), а `/vendor/lib64/libQnnHtp*.so` (V68/V69/V73/V75) и `libQnn*.so` возвращают `Permission denied`. При этом `/vendor/lib64/libOpenCL*.so` и `/dev/kgsl-3d0` (Vulkan 1.3 Compute на Adreno 750) доступны из Termux без root. Команда `python probe.py` автоматически проверяет эти ограничения.
 
 ## Разработка и тесты
 

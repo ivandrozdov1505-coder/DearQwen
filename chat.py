@@ -71,14 +71,18 @@ def prompt(messages,tools):
         pre+='<tool_call>\n<function={name}>\n<parameter={name}>\n{value}\n</parameter>\n</function>\n</tool_call>'
     out=[f'<|im_start|>system\n{pre}<|im_end|>\n']
     for message in messages:
-        role=message['role']
+        if not isinstance(message,dict):
+            raise ValueError('message must be an object')
+        role=message.get('role')
+        if not isinstance(role,str):
+            raise ValueError('role required')
         if role=='developer':
             role='system'
         if role not in ('user','system','assistant','tool'):
             raise ValueError('unsupported role')
         body=message.get('content') or ''
         if isinstance(body,list):
-            if any(part.get('type')!='text' for part in body):
+            if any(not isinstance(part,dict) or part.get('type')!='text' or not isinstance(part.get('text'),str) for part in body):
                 raise ValueError('text only')
             body=''.join(part['text'] for part in body)
         if not isinstance(body,str):

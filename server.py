@@ -3,6 +3,7 @@ import codecs
 import hmac
 import ipaddress
 import json
+import math
 import os
 import secrets
 import sys
@@ -63,27 +64,90 @@ def provider(host, port, ctx):
 
 
 class Session:
-    """One exact-prefix cache backed by batched prefill. Never expose or persist prompts."""
+    """One exact-prefix cache with automatic prefix checkpointing and atomic rollback."""
 
     def __init__(self, engine):
         self.engine = engine
         self.ids = []
         self.prediction = None
+        self.snapshot_ids = []
+        self.snapshot_prediction = None
+        self.dirty = False
+
+    def _clear_all(self):
+        self.ids.clear()
+        self.prediction = None
+        self.snapshot_ids.clear()
+        self.snapshot_prediction = None
+        self.dirty = False
 
     def begin(self, ids):
         n = len(self.ids)
-        if n > len(ids) or ids[:n] != self.ids or self.prediction is None:
-            self.ids.clear()
+        if not self.dirty and n <= len(ids) and ids[:n] == self.ids and self.prediction is not None:
+            return n
+        sn = len(self.snapshot_ids)
+        if (sn > 0 and sn <= len(ids) and ids[:sn] == self.snapshot_ids
+                and self.snapshot_prediction is not None and hasattr(self.engine, 'restore')):
+            try:
+                restored = self.engine.restore()
+            except Exception:
+                restored = -1
+            if restored == sn:
+                self.ids = list(self.snapshot_ids)
+                self.prediction = self.snapshot_prediction
+                self.dirty = False
+                return sn
+        self._clear_all()
+        self.engine.reset()
+        return 0
+
+    def snapshot(self, prediction=None):
+        if self.dirty or not self.ids or not hasattr(self.engine, 'snapshot'):
+            return False
+        pred = self.prediction if prediction is None else prediction
+        if pred is None:
+            return False
+        if hasattr(self.engine, 'pos') and self.engine.pos != len(self.ids):
+            return False
+        try:
+            pos = self.engine.snapshot()
+        except Exception:
+            return False
+        if pos == len(self.ids):
+            self.snapshot_ids = list(self.ids)
+            self.snapshot_prediction = pred
+            return True
+        return False
+
+    def rollback_or_reset(self):
+        sn = len(self.snapshot_ids)
+        if sn > 0 and self.snapshot_prediction is not None and hasattr(self.engine, 'restore'):
+            try:
+                pos = self.engine.restore()
+            except Exception:
+                pos = -1
+            if pos == sn:
+                self.ids = list(self.snapshot_ids)
+                self.prediction = self.snapshot_prediction
+                self.dirty = False
+                return sn
+        self._clear_all()
+        try:
             self.engine.reset()
-            return 0
-        return n
+        except Exception:
+            self.dirty = True
+        return 0
 
     def push(self, token, predict=True, **sample_kwargs):
         self.prediction = None
-        if sample_kwargs and any(v for k, v in sample_kwargs.items() if k in ('temperature', 'seed')):
-            value = self.engine.step(token, predict, **sample_kwargs)
-        else:
-            value = self.engine.step(token, predict)
+        try:
+            if sample_kwargs and any(v for k, v in sample_kwargs.items() if k in ('temperature', 'seed')):
+                value = self.engine.step(token, predict, **sample_kwargs)
+            else:
+                value = self.engine.step(token, predict)
+        except BaseException:
+            self.rollback_or_reset()
+            raise
         self.ids.append(token)
         if predict:
             self.prediction = value
@@ -96,7 +160,11 @@ class Session:
             return self.push(tokens[0], predict_last, **sample_kwargs)
         self.prediction = None
         if hasattr(self.engine, 'prefill'):
-            value = self.engine.prefill(tokens, predict_last, **sample_kwargs)
+            try:
+                value = self.engine.prefill(tokens, predict_last, **sample_kwargs)
+            except BaseException:
+                self.rollback_or_reset()
+                raise
             self.ids.extend(tokens)
             if predict_last:
                 self.prediction = value
@@ -158,20 +226,30 @@ class Handler(BaseHTTPRequestHandler):
         if not LOCK.acquire(blocking=False):
             return self.error(429, 'one generation at a time')
         self.streaming = False
+        self._session_touched = False
         try:
             n = int(self.headers.get('Content-Length', 0))
             if not 0 < n <= 2 * 1024 * 1024:
                 return self.error(413, 'expected a JSON body up to 2 MiB')
             data = json.loads(self.rfile.read(n))
+            if not isinstance(data, dict):
+                return self.error(400, 'JSON object required')
             if data.get('model') not in ACCEPTED_MODELS:
                 return self.error(404, 'unknown model')
             self.chat(data)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            if self._session_touched:
+                self.server.session.rollback_or_reset()
             return
         except (ValueError, TypeError, KeyError, AttributeError, RuntimeError) as e:
+            if self._session_touched:
+                self.server.session.rollback_or_reset()
             if self.streaming:
-                self.event({'error': {'message': str(e)}})
-                self.event(None)
+                try:
+                    self.event({'error': {'message': str(e)}})
+                    self.event(None)
+                except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                    pass
             else:
                 self.error(500 if isinstance(e, RuntimeError) else 400, str(e))
         finally:
@@ -181,27 +259,66 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(('data: ' + ('[DONE]' if data is None else compact(data)) + '\n\n').encode())
         self.wfile.flush()
 
+    @staticmethod
+    def _validate_float(raw, default, name, *, low=None, high=None, exclusive_low=False):
+        if raw is None:
+            return default
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError(f'{name} must be a number')
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError(f'{name} must be finite')
+        if low is not None and (val <= low if exclusive_low else val < low):
+            op = '>' if exclusive_low else '>='
+            raise ValueError(f'{name} must be {op} {low}')
+        if high is not None and val > high:
+            raise ValueError(f'{name} must be <= {high}')
+        return val
+
+    @staticmethod
+    def _validate_int(raw, default, name, *, minimum=None):
+        if raw is None:
+            return default
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ValueError(f'{name} must be an integer')
+        if minimum is not None and raw < minimum:
+            raise ValueError(f'{name} must be >= {minimum}')
+        return raw
+
     def chat(self, data):
         tok, engine = self.server.tokenizer, self.server.engine
-        tools = data.get('tools') or []
+        messages = data.get('messages')
+        if not isinstance(messages, list) or not messages:
+            raise ValueError('messages must be a non-empty list')
+        for message in messages:
+            if not isinstance(message, dict) or not isinstance(message.get('role'), str):
+                raise ValueError('each message must be an object with a string role')
+        tools = data.get('tools')
+        if tools is None:
+            tools = []
+        elif not isinstance(tools, list):
+            raise ValueError('tools must be a list')
         if data.get('tool_choice') == 'none':
             tools = []
-        temperature = float(data.get('temperature') or 0.0)
-        top_p = float(data.get('top_p', 1.0))
-        top_k = int(data.get('top_k') or 0)
-        seed = int(data.get('seed') or 0)
+        temperature = self._validate_float(data.get('temperature'), 0.0, 'temperature', low=0.0)
+        top_p = self._validate_float(data.get('top_p'), 1.0, 'top_p', low=0.0, high=1.0, exclusive_low=True)
+        top_k = self._validate_int(data.get('top_k'), 0, 'top_k', minimum=0)
+        seed = self._validate_int(data.get('seed'), 0, 'seed')
         stop_seqs = data.get('stop') or []
         if isinstance(stop_seqs, str):
             stop_seqs = [stop_seqs]
+        elif not isinstance(stop_seqs, list) or any(not isinstance(s, str) for s in stop_seqs):
+            raise ValueError('stop must be a string or list of strings')
         include_usage = bool((data.get('stream_options') or {}).get('include_usage'))
         sample_kw = {'temperature': temperature, 'top_p': top_p, 'top_k': top_k, 'seed': seed}
 
-        ids = tok.encode(prompt(data['messages'], tools))
+        raw_max = data['max_completion_tokens'] if data.get('max_completion_tokens') is not None else data.get('max_tokens', 512)
+        max_tokens = self._validate_int(raw_max, 512, 'max_tokens', minimum=1)
+
+        ids = tok.encode(prompt(messages, tools))
         if not ids or len(ids) >= engine.ctx:
-            raise ValueError(f'prompt {len(ids)} tokens, context {engine.ctx}')
-        budget = min(int(data.get('max_completion_tokens') or data.get('max_tokens', 512)), engine.ctx - len(ids))
-        if budget < 1:
-            raise ValueError('invalid max_tokens')
+            raise ValueError(f'prompt {len(ids)} tokens exceeds context {engine.ctx}')
+        budget = min(max_tokens, engine.ctx - len(ids))
         meta = {'id': 'chatcmpl-' + secrets.token_hex(10), 'model': MODEL, 'created': int(time.time())}
 
         def chunk(delta, finish=None, usage=None):
@@ -212,6 +329,7 @@ class Handler(BaseHTTPRequestHandler):
             self.event(obj)
 
         session = self.server.session
+        self._session_touched = True
         start = session.begin(ids)
         if data.get('stream'):
             self.send_response(200)
@@ -227,7 +345,25 @@ class Handler(BaseHTTPRequestHandler):
             if self.streaming and len(suffix) > 8:
                 self.wfile.write(b': prefill\n\n')
                 self.wfile.flush()
-            nxt = session.push_many(suffix, True, **sample_kw)
+            # Checkpoint stable system/tools prefix when tools are present; otherwise checkpoint prompt end.
+            checkpointed_sys = False
+            if tools and start == 0 and len(ids) >= 2:
+                try:
+                    pre_text = prompt(messages[:1], tools).split('<|im_end|>\n', 1)[0] + '<|im_end|>\n'
+                    sys_ids = tok.encode(pre_text)
+                except Exception:
+                    sys_ids = []
+                if 2 <= len(sys_ids) < len(ids) and ids[:len(sys_ids)] == sys_ids:
+                    session.push_many(sys_ids, True, **sample_kw)
+                    session.snapshot()
+                    checkpointed_sys = True
+                    nxt = session.push_many(ids[len(sys_ids):], True, **sample_kw)
+            if not checkpointed_sys:
+                nxt = session.push_many(suffix, True, **sample_kw)
+                if len(ids) >= 2 and (not tools or len(session.snapshot_ids) < 2):
+                    session.snapshot()
+        elif len(ids) >= 2 and not session.snapshot_ids:
+            session.snapshot()
 
         decoder = codecs.getincrementaldecoder('utf8')('replace')
         text, reason = '', 'length'
@@ -320,7 +456,10 @@ def main():
     parser.add_argument('--vram-mb', type=int, default=0)
     parser.add_argument('--retune', action='store_true')
     parser.add_argument('--prompt-tokens', type=int, default=0)
+    parser.add_argument('--decode-tokens', type=int, default=16)
     args = parser.parse_args()
+    if args.decode_tokens < 1:
+        parser.error('--decode-tokens must be >= 1')
     if args.command == 'config':
         print(json.dumps(provider(args.host, args.port, args.ctx), indent=2))
         return
@@ -346,7 +485,8 @@ def main():
             print(f'Prefill {len(ids)} tokens in {elapsed:.2f}s ({len(ids) / elapsed:.2f} tok/s)')
             start = time.monotonic()
             answer = []
-            for _ in range(16):
+            max_decode = min(args.decode_tokens, max(0, args.ctx - len(ids)))
+            for _ in range(max_decode):
                 if token in tokenizer.stop:
                     break
                 answer.append(tokenizer.raw[token])

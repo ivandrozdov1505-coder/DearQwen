@@ -45,6 +45,9 @@ def native():
         ('step_ex', I, [P, I, C.POINTER(U), I, F, F, I, U]),
         ('prefill', I, [P, C.POINTER(I), C.POINTER(U), I, I, F, F, I, U]),
         ('stats', I, [P, C.c_char_p, I]),
+        ('snapshot', I, [P]),
+        ('restore', I, [P]),
+        ('relieve_memory', I, [P]),
     ]
     for name, result, args in specs:
         fn = getattr(lib, 'sq_' + name, None)
@@ -274,8 +277,19 @@ class Engine:
         return result
 
     def reset(self):
-        self.prev = self.older = self.eos
         self.check(self.lib.sq_reset(self.handle))
+        self.prev = self.older = self.eos
+        self.pos = 0
+        self._snapshot = None
+
+    @staticmethod
+    def _validate_sampling(temperature, top_p, top_k=0):
+        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or not math.isfinite(temperature) or temperature < 0.0:
+            raise ValueError('temperature must be finite and >= 0')
+        if isinstance(top_p, bool) or not isinstance(top_p, (int, float)) or not math.isfinite(top_p) or not (0.0 < top_p <= 1.0):
+            raise ValueError('top_p must be finite and in (0, 1]')
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 0:
+            raise ValueError('top_k must be an integer >= 0')
 
     def _ple_indices(self, token):
         a, b, c = self.mult
@@ -286,15 +300,25 @@ class Engine:
         return ids
 
     def step(self, token, predict=True, *, temperature=0.0, top_p=1.0, top_k=0, seed=0):
+        self._validate_sampling(temperature, top_p, top_k)
+        saved_ple = (self.prev, self.older)
         indices = (U * 16)(*self._ple_indices(token))
-        if (temperature > 0.0 or seed) and hasattr(self.lib, 'sq_step_ex'):
-            return self.check(self.lib.sq_step_ex(
-                self.handle, token, indices, int(bool(predict)),
-                F(temperature), F(top_p), int(top_k), U(seed)
-            ))
-        return self.check(self.lib.sq_step(self.handle, token, indices, int(bool(predict))))
+        try:
+            if (temperature > 0.0 or seed) and hasattr(self.lib, 'sq_step_ex'):
+                out = self.check(self.lib.sq_step_ex(
+                    self.handle, token, indices, int(bool(predict)),
+                    F(temperature), F(top_p), int(top_k), U(seed)
+                ))
+            else:
+                out = self.check(self.lib.sq_step(self.handle, token, indices, int(bool(predict))))
+        except BaseException:
+            self.prev, self.older = saved_ple
+            raise
+        self.pos += 1
+        return out
 
     def prefill(self, tokens, predict_last=True, *, temperature=0.0, top_p=1.0, top_k=0, seed=0):
+        self._validate_sampling(temperature, top_p, top_k)
         if not tokens:
             return 0
         if len(tokens) == 1:
@@ -308,19 +332,50 @@ class Engine:
             return val
         n = len(tokens)
         c_tokens = (I * n)(*tokens)
+        saved_ple = (self.prev, self.older)
         all_ids = []
         for t in tokens:
             all_ids.extend(self._ple_indices(t))
         c_ids = (U * (16 * n))(*all_ids)
-        return self.check(self.lib.sq_prefill(
-            self.handle, c_tokens, c_ids, n, int(bool(predict_last)),
-            F(temperature), F(top_p), int(top_k), U(seed)
-        ))
+        try:
+            out = self.check(self.lib.sq_prefill(
+                self.handle, c_tokens, c_ids, n, int(bool(predict_last)),
+                F(temperature), F(top_p), int(top_k), U(seed)
+            ))
+        except BaseException:
+            self.prev, self.older = saved_ple
+            raise
+        self.pos += n
+        return out
+
+    def snapshot(self):
+        if not hasattr(self.lib, 'sq_snapshot'):
+            return -1
+        pos = self.check(self.lib.sq_snapshot(self.handle))
+        self._snapshot = (self.prev, self.older, pos)
+        self.pos = pos
+        return pos
+
+    def restore(self):
+        if not hasattr(self.lib, 'sq_restore') or self._snapshot is None:
+            return -1
+        pos = self.lib.sq_restore(self.handle)
+        if pos < 0:
+            self._snapshot = None
+            return -1
+        self.prev, self.older, _ = self._snapshot
+        self.pos = pos
+        return pos
+
+    def relieve_memory(self):
+        if not hasattr(self.lib, 'sq_relieve_memory'):
+            return 0
+        return self.check(self.lib.sq_relieve_memory(self.handle))
 
     def stats(self):
         if not hasattr(self.lib, 'sq_stats'):
             return {}
-        buf = C.create_string_buffer(2048)
+        buf = C.create_string_buffer(4096)
         n = self.check(self.lib.sq_stats(self.handle, buf, len(buf)))
         return json.loads(buf.raw[:n].decode('utf8'))
 

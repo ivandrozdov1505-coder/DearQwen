@@ -9,6 +9,7 @@
 #include "cpu_features.hpp"
 #include "sysmon.hpp"
 #include "threadpool.hpp"
+#include "attention_opt.hpp"
 
 #include <algorithm>
 #include <array>
@@ -47,7 +48,16 @@ struct PleCache {
         map.clear();
     }
 
+    void trim(size_t keep) {
+        while (map.size() > keep && !lru.empty()) {
+            uint64_t victim = lru.back();
+            lru.pop_back();
+            map.erase(victim);
+        }
+    }
+
     void fetch(uint64_t global_idx, const vector<Matrix>& tables, float* dst) {
+        check(row_dim > 0, "PLE row_dim not initialized");
         auto it = map.find(global_idx);
         if (it != map.end()) {
             ++hits;
@@ -75,12 +85,12 @@ struct PleCache {
         std::memcpy(dst, row.data(), row_dim * sizeof(float));
         if (capacity > 0) {
             if (map.size() >= capacity) {
-                uint64_t victim = lru.back();
-                lru.pop_back();
-                map.erase(victim);
+                trim(capacity - 1);
             }
             lru.push_front(global_idx);
             map.emplace(global_idx, make_pair(std::move(row), lru.begin()));
+        } else if (!map.empty()) {
+            clear();
         }
         // Periodically hint the OS kernel to drop cold PLE page-cache pages.
         if (++reads_since_advise >= 16384) {
@@ -97,20 +107,107 @@ struct PleCache {
 struct State {
     V conv;
     V memory;
-    vector<uint16_t> keys_f16;
-    vector<uint16_t> values_f16;
-    V partial;
-    V compressed;
-    int kv_len = 0;
+    KvCacheF16 kv;
+    QsaState qsa;
 
     void clear() {
         conv.clear();
         memory.clear();
-        keys_f16.clear();
-        values_f16.clear();
-        partial.clear();
-        compressed.clear();
-        kv_len = 0;
+        kv.clear();
+        qsa.clear();
+    }
+};
+
+struct LayerSnapshot {
+    V conv;
+    V memory;
+    int kv_len = 0;
+    QsaSnapshot qsa_snap;
+};
+
+struct EngineSnapshot {
+    bool valid = false;
+    int pos = 0;
+    V lexical;
+    vector<LayerSnapshot> layers;
+};
+
+struct PrefillScratch {
+    V H_buf, X_buf, Out_buf, Inj_buf;
+    V U, Z_all, Inj_raw, Z_r, G_all;
+    V Q, Kbuf, Vbuf, Y_attn, idx_proj;
+    V QKV, Z, Abuf, Bbuf, Y_delta;
+    V mlp_G, mlp_U;
+    V Router, ShGate, ShOut, sh_G, sh_U;
+    V ExX, ExG, ExU, ExY, ExAllY;
+    vector<vector<pair<int, float>>> by_expert;
+    vector<int> active_experts, cpu_experts;
+    vector<size_t> cpu_off;
+
+    void ensure(int M, int D, int HD, int H, int R, int A, int F, int B, int N) {
+        auto grow = [](V& v, size_t n) {
+            if (v.size() < n) v.resize(n);
+        };
+        grow(H_buf, size_t(M) * HD);
+        grow(X_buf, size_t(M) * D);
+        grow(Out_buf, size_t(M) * D);
+        grow(Inj_buf, size_t(M) * H);
+        grow(U, size_t(M) * HD);
+        grow(Z_all, size_t(M) * (R + H));
+        grow(Inj_raw, size_t(M) * H);
+        grow(Z_r, size_t(M) * R);
+        grow(G_all, size_t(M) * HD);
+        grow(Q, size_t(M) * 2 * A * B);
+        grow(Kbuf, size_t(M) * F * B);
+        grow(Vbuf, size_t(M) * F * B);
+        grow(Y_attn, size_t(M) * A * B);
+        grow(idx_proj, size_t(M) * 5 * QsaState::WIDTH);
+        grow(QKV, size_t(M) * 4 * D);
+        grow(Z, size_t(M) * 2 * D);
+        grow(Abuf, size_t(M) * std::max(2 * N, 1));
+        grow(Bbuf, size_t(M) * std::max(2 * N, 1));
+        grow(Y_delta, size_t(M) * 2 * D);
+    }
+};
+
+static string dq_getenv(const char* name) {
+#if defined(_MSC_VER)
+    char* buf = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) != 0 || !buf) return "";
+    string val(buf);
+    std::free(buf);
+    return val;
+#else
+    const char* v = std::getenv(name);
+    return v ? string(v) : "";
+#endif
+}
+
+struct StageProfile {
+    double embed = 0, ple = 0, hc_mix = 0;
+    double delta_proj = 0, delta_rec = 0;
+    double attn_proj = 0, attn_core = 0;
+    double moe_router = 0, moe_shared = 0, moe_routed = 0;
+    double lm_head = 0;
+
+    void reset() { *this = StageProfile{}; }
+    void print(const char* kind, int n_tok, double total_ms) const {
+        if (total_ms <= 0.0) return;
+        auto pct = [&](double v) { return 100.0 * v / total_ms; };
+        fprintf(stderr,
+                "[PROFILE] %s n=%d total=%.1fms (%.2fms/tok) | "
+                "embed=%.1f(%.0f%%) ple=%.1f(%.0f%%) hc=%.1f(%.0f%%) "
+                "dproj=%.1f(%.0f%%) drec=%.1f(%.0f%%) "
+                "aproj=%.1f(%.0f%%) acore=%.1f(%.0f%%) "
+                "rtr=%.1f(%.0f%%) sh=%.1f(%.0f%%) rtd=%.1f(%.0f%%) "
+                "lm=%.1f(%.0f%%)\n",
+                kind, n_tok, total_ms, total_ms / std::max(1, n_tok),
+                embed, pct(embed), ple, pct(ple), hc_mix, pct(hc_mix),
+                delta_proj, pct(delta_proj), delta_rec, pct(delta_rec),
+                attn_proj, pct(attn_proj), attn_core, pct(attn_core),
+                moe_router, pct(moe_router), moe_shared, pct(moe_shared),
+                moe_routed, pct(moe_routed), lm_head, pct(lm_head));
     }
 };
 
@@ -120,6 +217,17 @@ struct SampleParams {
     int top_k = 0;
     uint64_t seed = 0;
 };
+
+static SampleParams sanitize_sample(float temperature, float top_p, int top_k, uint64_t seed) {
+    check(std::isfinite(temperature), "non-finite temperature");
+    check(std::isfinite(top_p), "non-finite top_p");
+    SampleParams sp;
+    sp.temperature = std::max(0.f, temperature);
+    sp.top_p = std::clamp(top_p, 1e-6f, 1.f);
+    sp.top_k = std::max(0, top_k);
+    sp.seed = seed;
+    return sp;
+}
 
 static uint64_t xorshift64(uint64_t& state) {
     uint64_t x = state ? state : 0x9E3779B97F4A7C15ull;
@@ -152,10 +260,12 @@ static int sample_from_logits(V& logits, const SampleParams& sp, uint64_t& rng_s
     double sum = 0.0;
     for (size_t i = 0; i < idx.size(); ++i) {
         float p = std::exp((logits[idx[i]] - max_l) * inv_t);
+        if (!std::isfinite(p)) p = 0.f;
         probs[i] = p;
         sum += p;
     }
-    double inv_s = sum > 0.0 ? (1.0 / sum) : 0.0;
+    if (!(sum > 0.0) || !std::isfinite(sum)) return idx[0];
+    double inv_s = 1.0 / sum;
     for (float& p : probs) p = float(p * inv_s);
 
     if (sp.top_p < 1.f && sp.top_p > 0.f) {
@@ -222,7 +332,7 @@ struct Engine {
     float offset = 0.f;
     float rope_theta = 1e7f;
     int cpuThreads = 1;
-    int prefillChunk = 16;
+    int prefillChunk = 64;
     bool use_fast_sdot = true;
     bool gpu_failed = false;
 
@@ -247,11 +357,17 @@ struct Engine {
     // Persistent scratch buffers (minimizes heap allocations inside step/prefill)
     V s_h, s_u, s_z, s_gate, s_inject, s_x, s_out;
     V s_qkv, s_za, s_a, s_b, s_y, s_diff;
-    V s_attn_q, s_attn_k, s_attn_v, s_attn_y, s_attn_scores;
-    V s_router, s_sh_out, s_exp_g, s_exp_u, s_exp_y;
+    V s_attn_q, s_attn_k, s_attn_v, s_attn_y, s_idx_proj;
+    V s_router, s_sh_out, s_exp_g, s_exp_u, s_exp_y, s_exp_outs;
+    V s_conv_tmp;
+    vector<int> s_order, s_cpu_exp;
+    V s_weights, s_cpu_w;
+    PrefillScratch pf;
+    EngineSnapshot snap;
     V s_logits;
     V s_ple_emb, s_ple_key, s_ple_val, s_ple_add, s_ple_norm;
     QuantizedVec qv_scratch;
+    QuantizedVec qv_scratch_down;
 
     // Backend state
     unique_ptr<gpu::Runtime> gpu_rt;
@@ -264,11 +380,26 @@ struct Engine {
     map<S, unique_ptr<nn::Graph>> graphs;
     size_t gpu_offload_count = 0;
     size_t gpu_offload_bytes = 0;
+    uint64_t gpu_hc_fused = 0;
+    uint64_t mem_pressure_events = 0;
+    uint64_t tokens_since_mem_check = 0;
     string active_backend = "cpu";
     string gpu_device_name;
     double last_prefill_tps = 0.0;
     double last_decode_tps = 0.0;
     uint64_t rng_state = 0x123456789ABCDEF0ull;
+    bool profile_enabled = false;
+    StageProfile prof;
+
+    using ProfClock = chrono::steady_clock;
+    inline ProfClock::time_point prof_now() const {
+        return profile_enabled ? ProfClock::now() : ProfClock::time_point{};
+    }
+    inline void prof_add(double& acc, ProfClock::time_point t0) const {
+        if (profile_enabled) {
+            acc += chrono::duration<double, milli>(ProfClock::now() - t0).count();
+        }
+    }
 
     // D hidden, H streams, R mix rank, L layers, K routed, N key heads,
     // E recurrent head dimension, A attention heads, F KV heads, B head width.
@@ -281,6 +412,16 @@ struct Engine {
         check(D > 0 && H >= 1 && L >= 1 && A > 0 && F > 0 && A % F == 0 && rot <= B && rot % 2 == 0,
               "architecture");
         if (N > 0 && E > 0) check(D == N * E, "linear attention dim mismatch");
+        if (dq_getenv("DEARQWEN_PROFILE") == "1") {
+            profile_enabled = true;
+        }
+        if (dq_getenv("DEARQWEN_EXACT_CPU") == "1") {
+            use_fast_sdot = false;
+        }
+        if (string cenv = dq_getenv("DEARQWEN_PREFILL_CHUNK"); !cenv.empty()) {
+            int cv = std::atoi(cenv.c_str());
+            if (cv >= 1) prefillChunk = std::clamp(cv, 1, 64);
+        }
         precompute_rope();
     }
 
@@ -308,7 +449,7 @@ struct Engine {
         // Cache all small 1D vectors so zero mmap decoding happens in hot paths.
         vec_cache.clear();
         for (const auto& [k, m] : tensors) {
-            if (!m.bits && m.weights.count <= 65536 && m.banks == 1 && (m.rows == 1 || m.cols == 1)) {
+            if (!m.bits && m.weights.count <= 65536 && (m.rows == 1 || m.cols == 1)) {
                 V v(m.weights.count);
                 for (size_t i = 0; i < m.weights.count; ++i) v[i] = m.weights.at(i);
                 vec_cache.emplace(k, std::move(v));
@@ -344,7 +485,13 @@ struct Engine {
         s_attn_k.resize(F * B);
         s_attn_v.resize(F * B);
         s_attn_y.resize(A * B);
-        s_attn_scores.resize(std::min(context, 4096));
+        s_idx_proj.resize(5 * QsaState::WIDTH);
+        for (int i = 0; i < L; ++i) {
+            if (layer_is_full_attn[i]) {
+                state[i].kv.init(context, F, B);
+                state[i].qsa.init(context);
+            }
+        }
         s_ple_emb.resize(D);
         s_ple_key.resize(H * D);
         s_ple_val.resize(D);
@@ -444,6 +591,39 @@ struct Engine {
         }
     }
 
+    bool can_fuse_cpu_sdot(const S& name, const QuantizedVec& qv) const {
+        if (!use_fast_sdot || !cpu_features().dotprod) return false;
+#ifdef DEARQWEN_VULKAN
+        if (!gpu_failed && gpu_rt && vk_mats.count(name)) return false;
+#else
+        if (!gpu_failed && projections.count(name)) return false;
+#endif
+        if (graphs.count(name)) return false;
+        auto it = tensors.find(name);
+        if (it == tensors.end()) return false;
+        const Matrix& m = it->second;
+        return m.bits != 0 && m.banks == 1 && qv.cols == m.cols && (m.bits != 2 || qv.has_q2);
+    }
+
+    void mv_prequant_into(const S& name, const float* x, const QuantizedVec& qv,
+                          float* y, int out, int expert = 0) {
+        auto& m = get(name);
+        check(m.rows == out, "projection: " + name);
+        bool on_accel = false;
+#ifdef DEARQWEN_VULKAN
+        if (!gpu_failed && expert == 0 && gpu_rt && vk_mats.count(name)) on_accel = true;
+#else
+        if (!gpu_failed && expert == 0 && projections.count(name)) on_accel = true;
+#endif
+        if (!on_accel && expert == 0 && graphs.count(name)) on_accel = true;
+        if (!on_accel && use_fast_sdot && m.bits && cpu_features().dotprod &&
+            qv.cols == m.cols && (m.bits != 2 || qv.has_q2)) {
+            m.run_sdot_prequant_into(qv, y, expert, &pool);
+            return;
+        }
+        mv_into(name, x, y, out, expert);
+    }
+
     V mv(const S& name, const V& x, int out, int expert = 0) {
         V y(out);
         mv_into(name, x.data(), y.data(), out, expert);
@@ -496,24 +676,76 @@ struct Engine {
         int rank = get(p + "input_mix_weight_down").rows;
         check(rank == R || (inject_opt && rank == R + H), "HC rank");
         s_z.resize(rank);
-        mv_into(p + "input_mix_weight_down", s_u.data(), s_z.data(), rank);
-        if (inject_opt) {
-            if (rank == R) {
-                mv_into(p + "block_inject_weight", s_u.data(), inject_opt, H);
-            } else {
-                for (int i = 0; i < H; ++i) inject_opt[i] = s_z[R + i];
-            }
-            for (int i = 0; i < H; ++i) inject_opt[i] = 2.f * sigmoid(inject_opt[i] / H);
-        }
-        for (int i = 0; i < R; ++i) s_z[i] = silu(s_z[i] / H);
         s_gate.resize(HD);
-        mv_into(p + "input_mix_weight_up", s_z.data(), s_gate.data(), HD);
+        bool hc_done = false;
+#ifdef DEARQWEN_VULKAN
+        if (!gpu_failed && gpu_rt) {
+            auto idown = vk_mats.find(p + "input_mix_weight_down");
+            auto iup = vk_mats.find(p + "input_mix_weight_up");
+            if (idown != vk_mats.end() && iup != vk_mats.end()) {
+                try {
+                    const bool fused_inj = (rank == R + H);
+                    const bool need_sep_inj = (inject_opt != nullptr && !fused_inj);
+                    auto iinj = need_sep_inj ? vk_mats.find(p + "block_inject_weight") : vk_mats.end();
+                    const gpu::GpuMatrix* inj_mat = (need_sep_inj && iinj != vk_mats.end()) ? &iinj->second : nullptr;
+                    float* gpu_inj_out = (inject_opt != nullptr && (fused_inj || inj_mat != nullptr)) ? inject_opt : nullptr;
+                    auto batch = gpu_rt->submit_hc_mix_async(
+                        idown->second, inj_mat, iup->second, s_u.data(), HD, R, H, s_gate.data(), gpu_inj_out);
+                    if (need_sep_inj && inj_mat == nullptr) {
+                        mv_into(p + "block_inject_weight", s_u.data(), inject_opt, H);
+                    }
+                    gpu_rt->wait_batch(batch);
+                    if (inject_opt) {
+                        for (int i = 0; i < H; ++i) inject_opt[i] = 2.f * sigmoid(inject_opt[i] / H);
+                    }
+                    ++gpu_hc_fused;
+                    hc_done = true;
+                } catch (const exception& e) {
+                    fprintf(stderr, "Vulkan HC mix %s: %s, disabling GPU\n", p.c_str(), e.what());
+                    gpu_failed = true;
+                    vk_mats.clear();
+                    gpu_offload_count = 0;
+                    gpu_offload_bytes = 0;
+                }
+            }
+        }
+#endif
+        if (!hc_done) {
+            const auto& m_down = get(p + "input_mix_weight_down");
+            bool pq_u = false;
+            if (use_fast_sdot && cpu_features().dotprod && m_down.bits && (HD % 64 == 0)) {
+                bool need_q2 = (m_down.bits == 2);
+                if (inject_opt && rank == R) need_q2 = need_q2 || (get(p + "block_inject_weight").bits == 2);
+                quantize_input(s_u.data(), HD, qv_scratch, need_q2);
+                pq_u = true;
+            }
+            if (pq_u && inject_opt && rank == R &&
+                can_fuse_cpu_sdot(p + "input_mix_weight_down", qv_scratch) &&
+                can_fuse_cpu_sdot(p + "block_inject_weight", qv_scratch)) {
+                const Matrix* ms[2] = {&m_down, &get(p + "block_inject_weight")};
+                float* ys[2] = {s_z.data(), inject_opt};
+                run_multi_sdot_prequant(qv_scratch, ms, ys, 2, &pool);
+                for (int i = 0; i < H; ++i) inject_opt[i] = 2.f * fast_sigmoid_f32(inject_opt[i] / H);
+            } else {
+                if (pq_u) mv_prequant_into(p + "input_mix_weight_down", s_u.data(), qv_scratch, s_z.data(), rank);
+                else mv_into(p + "input_mix_weight_down", s_u.data(), s_z.data(), rank);
+                if (inject_opt) {
+                    if (rank == R) {
+                        if (pq_u) mv_prequant_into(p + "block_inject_weight", s_u.data(), qv_scratch, inject_opt, H);
+                        else mv_into(p + "block_inject_weight", s_u.data(), inject_opt, H);
+                    } else {
+                        for (int i = 0; i < H; ++i) inject_opt[i] = s_z[R + i];
+                    }
+                    for (int i = 0; i < H; ++i) inject_opt[i] = 2.f * fast_sigmoid_f32(inject_opt[i] / H);
+                }
+            }
+            for (int i = 0; i < R; ++i) s_z[i] = silu(s_z[i] / H);
+            mv_into(p + "input_mix_weight_up", s_z.data(), s_gate.data(), HD);
+        }
         std::fill_n(out_v, D, 0.f);
         const float inv_h = 1.f / float(H);
         for (int h_idx = 0; h_idx < H; ++h_idx) {
-            const float* gp = s_gate.data() + h_idx * D;
-            const float* up = s_u.data() + h_idx * D;
-            for (int j = 0; j < D; ++j) out_v[j] += sigmoid(gp[j]) * up[j] * inv_h;
+            sigmoid_add_mul(out_v, s_gate.data() + h_idx * D, s_u.data() + h_idx * D, inv_h, D);
         }
     }
 
@@ -525,23 +757,23 @@ struct Engine {
         }
     }
 
-    void conv_inplace(const S& p, V& history, float* x, int n, int dilation) const {
+    void conv_inplace(const S& p, V& history, float* x, int n, int dilation) {
         const auto& w = vec_ref(p + "conv1d", 4 * n);
         if (history.empty()) history.assign(size_t(n) * 3 * dilation, 0.f);
         const float* h0 = history.data();
         const float* h1 = history.data() + size_t(n) * dilation;
         const float* h2 = history.data() + size_t(n) * 2 * dilation;
-        // Shift history after reading into local output via temp buffer.
-        V tmp(n);
+        // Shift history after reading into local output via reusable temp buffer.
+        if (s_conv_tmp.size() < size_t(n)) s_conv_tmp.resize(size_t(n));
         for (int j = 0; j < n; ++j) {
             float s = w[4 * j + 3] * x[j] + h0[j] * w[4 * j + 0] +
                       h1[j] * w[4 * j + 1] + h2[j] * w[4 * j + 2];
-            tmp[j] = silu(s);
+            s_conv_tmp[j] = silu(s);
         }
         size_t shift = history.size() - size_t(n);
         if (shift > 0) std::memmove(history.data(), history.data() + n, shift * sizeof(float));
         std::memcpy(history.data() + shift, x, size_t(n) * sizeof(float));
-        std::memcpy(x, tmp.data(), size_t(n) * sizeof(float));
+        std::memcpy(x, s_conv_tmp.data(), size_t(n) * sizeof(float));
     }
 
     void ple(const S& p, float* h, const uint64_t* ids) {
@@ -569,7 +801,21 @@ struct Engine {
     }
 
     void delta(const S& p, State& s, const float* x, float* out_d) {
+        auto tp = prof_now();
         // Hybrid async overlap: launch in_proj_qkv + in_proj_z on GPU while CPU runs in_proj_a + in_proj_b!
+        bool pq_x = false;
+        auto ensure_pq_delta = [&](bool need_all) {
+            if (pq_x || !use_fast_sdot || !cpu_features().dotprod || (D % 64 != 0)) return;
+            const auto& ma = get(p + "in_proj_a");
+            const auto& mb = get(p + "in_proj_b");
+            if (!ma.bits && !mb.bits && !need_all) return;
+            bool need_q2 = (ma.bits == 2 || mb.bits == 2);
+            if (need_all) {
+                need_q2 = need_q2 || (get(p + "in_proj_qkv").bits == 2) || (get(p + "in_proj_z").bits == 2);
+            }
+            quantize_input(x, D, qv_scratch, need_q2);
+            pq_x = true;
+        };
 #ifdef DEARQWEN_VULKAN
         bool gpu_launched = false;
         gpu::AsyncBatch abatch;
@@ -590,8 +836,31 @@ struct Engine {
                 }
             }
         }
-        mv_into(p + "in_proj_a", x, s_a.data(), 2 * N);
-        mv_into(p + "in_proj_b", x, s_b.data(), 2 * N);
+        bool qkv_z_done = false;
+        ensure_pq_delta(!gpu_launched);
+        if (pq_x && can_fuse_cpu_sdot(p + "in_proj_a", qv_scratch) &&
+            can_fuse_cpu_sdot(p + "in_proj_b", qv_scratch)) {
+            if (!gpu_launched && can_fuse_cpu_sdot(p + "in_proj_qkv", qv_scratch) &&
+                can_fuse_cpu_sdot(p + "in_proj_z", qv_scratch)) {
+                const Matrix* ms[4] = {
+                    &get(p + "in_proj_qkv"), &get(p + "in_proj_z"),
+                    &get(p + "in_proj_a"), &get(p + "in_proj_b")
+                };
+                float* ys[4] = {s_qkv.data(), s_za.data(), s_a.data(), s_b.data()};
+                run_multi_sdot_prequant(qv_scratch, ms, ys, 4, &pool);
+                qkv_z_done = true;
+            } else {
+                const Matrix* ms[2] = {&get(p + "in_proj_a"), &get(p + "in_proj_b")};
+                float* ys[2] = {s_a.data(), s_b.data()};
+                run_multi_sdot_prequant(qv_scratch, ms, ys, 2, &pool);
+            }
+        } else if (pq_x) {
+            mv_prequant_into(p + "in_proj_a", x, qv_scratch, s_a.data(), 2 * N);
+            mv_prequant_into(p + "in_proj_b", x, qv_scratch, s_b.data(), 2 * N);
+        } else {
+            mv_into(p + "in_proj_a", x, s_a.data(), 2 * N);
+            mv_into(p + "in_proj_b", x, s_b.data(), 2 * N);
+        }
         if (gpu_launched) {
             try {
                 gpu_rt->wait_batch(abatch);
@@ -602,16 +871,41 @@ struct Engine {
                 mv_into(p + "in_proj_qkv", x, s_qkv.data(), 4 * D);
                 mv_into(p + "in_proj_z", x, s_za.data(), 2 * D);
             }
+        } else if (!qkv_z_done) {
+            if (pq_x) {
+                mv_prequant_into(p + "in_proj_qkv", x, qv_scratch, s_qkv.data(), 4 * D);
+                mv_prequant_into(p + "in_proj_z", x, qv_scratch, s_za.data(), 2 * D);
+            } else {
+                mv_into(p + "in_proj_qkv", x, s_qkv.data(), 4 * D);
+                mv_into(p + "in_proj_z", x, s_za.data(), 2 * D);
+            }
+        }
+#else
+        ensure_pq_delta(true);
+        if (pq_x && can_fuse_cpu_sdot(p + "in_proj_qkv", qv_scratch) &&
+            can_fuse_cpu_sdot(p + "in_proj_z", qv_scratch) &&
+            can_fuse_cpu_sdot(p + "in_proj_a", qv_scratch) &&
+            can_fuse_cpu_sdot(p + "in_proj_b", qv_scratch)) {
+            const Matrix* ms[4] = {
+                &get(p + "in_proj_qkv"), &get(p + "in_proj_z"),
+                &get(p + "in_proj_a"), &get(p + "in_proj_b")
+            };
+            float* ys[4] = {s_qkv.data(), s_za.data(), s_a.data(), s_b.data()};
+            run_multi_sdot_prequant(qv_scratch, ms, ys, 4, &pool);
+        } else if (pq_x) {
+            mv_prequant_into(p + "in_proj_qkv", x, qv_scratch, s_qkv.data(), 4 * D);
+            mv_prequant_into(p + "in_proj_z", x, qv_scratch, s_za.data(), 2 * D);
+            mv_prequant_into(p + "in_proj_a", x, qv_scratch, s_a.data(), 2 * N);
+            mv_prequant_into(p + "in_proj_b", x, qv_scratch, s_b.data(), 2 * N);
         } else {
             mv_into(p + "in_proj_qkv", x, s_qkv.data(), 4 * D);
             mv_into(p + "in_proj_z", x, s_za.data(), 2 * D);
+            mv_into(p + "in_proj_a", x, s_a.data(), 2 * N);
+            mv_into(p + "in_proj_b", x, s_b.data(), 2 * N);
         }
-#else
-        mv_into(p + "in_proj_qkv", x, s_qkv.data(), 4 * D);
-        mv_into(p + "in_proj_z", x, s_za.data(), 2 * D);
-        mv_into(p + "in_proj_a", x, s_a.data(), 2 * N);
-        mv_into(p + "in_proj_b", x, s_b.data(), 2 * N);
 #endif
+        prof_add(prof.delta_proj, tp);
+        auto tr = prof_now();
         conv_inplace(p, s.conv, s_qkv.data(), 4 * D, 1);
         const auto& logA = vec_ref(p + "A_log", 2 * N);
         const auto& dt = vec_ref(p + "dt_bias", 2 * N);
@@ -705,7 +999,10 @@ struct Engine {
                 for (int j = 0; j < E; ++j) out[j] *= sigmoid(zp[j]);
             }
         }, std::max(1, (2 * N) / pool.threads()));
+        prof_add(prof.delta_rec, tr);
+        auto to = prof_now();
         mv_into(p + "out_proj", s_y.data(), out_d, D);
+        prof_add(prof.delta_proj, to);
     }
 
     void rope(float* x, int position) const {
@@ -725,96 +1022,85 @@ struct Engine {
         rope(x, position);
     }
 
-    vector<int> selectKeys(const S& p, State& s, const float* x, int cur_pos) {
-        vector<int> indices;
-        constexpr int width = 128, budget = 512;
-        if (context <= 2048 || !has_tensor(p + "index_qk_proj")) {
-            indices.resize(cur_pos + 1);
-            iota(indices.begin(), indices.end(), 0);
-            return indices;
-        }
-        check(rot <= width, "indexer rotation");
-        V proj(5 * width);
-        mv_into(p + "index_qk_proj", x, proj.data(), 5 * width);
-        if (s.partial.empty()) s.partial.assign(width, 0.f);
-        for (int j = 0; j < width; ++j) s.partial[j] += proj[4 * width + j] * 0.25f;
-        if (cur_pos % 4 == 3) {
-            norm_inplace(s.partial.data(), width, p + "k_layernorm", width);
-            rope(s.partial.data(), cur_pos - 3);
-            s.compressed.insert(s.compressed.end(), s.partial.begin(), s.partial.end());
-            std::fill(s.partial.begin(), s.partial.end(), 0.f);
-        }
-        int count = (cur_pos + 1) / 4;
-        vector<int> groups(count);
-        iota(groups.begin(), groups.end(), 0);
-        if (count > budget) {
-            V score(count, 0.f);
-            const auto& w = vec_ref(p + "q_layernorm", width);
-            for (int i = 0; i < 4; ++i) {
-                float* q = proj.data() + i * width;
-                normalize(q, width, w.data(), offset);
-                rope(q, cur_pos);
-                for (int g = 0; g < count; ++g) {
-                    score[g] += std::max(0.f, dot(q, s.compressed.data() + size_t(g) * width, width));
-                }
-            }
-            partial_sort(groups.begin(), groups.begin() + budget, groups.end(),
-                         [&](int a, int b) { return score[a] > score[b]; });
-            groups.resize(budget);
-            sort(groups.begin(), groups.end());
-        }
-        indices.reserve(groups.size() * 4 + 4);
-        for (int g : groups)
-            for (int j = 0; j < 4; ++j) indices.push_back(g * 4 + j);
-        for (int j = count * 4; j <= cur_pos; ++j) indices.push_back(j);
-        return indices;
-    }
-
-    void append_kv_f16(State& s, const float* k, const float* v) {
-        size_t kv_dim = size_t(F) * B;
-        size_t old = s.keys_f16.size();
-        s.keys_f16.resize(old + kv_dim);
-        s.values_f16.resize(old + kv_dim);
-        for (size_t i = 0; i < kv_dim; ++i) {
-            s.keys_f16[old + i] = f32_to_f16(k[i]);
-            s.values_f16[old + i] = f32_to_f16(v[i]);
-        }
-        ++s.kv_len;
-    }
-
     void attention_from_qkv(const S& p, State& s, const float* x, float* q, float* k, float* v,
-                            int cur_pos, float* out_d) {
+                            int cur_pos, float* out_d, const float* precomputed_idx_proj = nullptr,
+                            const QuantizedVec* prequant_x = nullptr) {
+        auto tc = prof_now();
         const auto& qw = vec_ref(p + "q_norm", B);
         const auto& kw = vec_ref(p + "k_norm", B);
         for (int h = 0; h < F; ++h) rotateHead(k + h * B, kw, cur_pos);
-        append_kv_f16(s, k, v);
-        auto indices = selectKeys(p + "indexer.", s, x, cur_pos);
-        const float inv_sqrt_b = 1.f / std::sqrt(float(B));
-        std::fill_n(s_attn_y.data(), A * B, 0.f);
-        const size_t nidx = indices.size();
-        pool.parallel_for(A, [&](int h_begin, int h_end) {
-            V scores(nidx);
-            for (int h = h_begin; h < h_end; ++h) {
-                float* query = q + h * 2 * B;
-                rotateHead(query, qw, cur_pos);
-                int group = h / (A / F);
-                for (size_t t = 0; t < nidx; ++t) {
-                    const uint16_t* kp = s.keys_f16.data() + (size_t(indices[t]) * F + group) * B;
-                    scores[t] = dot_f16(query, kp, B) * inv_sqrt_b;
+        s.kv.append(k, v);
+
+        S ip = p + "indexer.";
+        bool use_qsa = (context > 2048 && has_tensor(ip + "index_qk_proj"));
+        const float* idx_proj_ptr = nullptr;
+        const float* idx_qw = nullptr;
+        const float* idx_kw = nullptr;
+        if (use_qsa) {
+            if (precomputed_idx_proj) {
+                idx_proj_ptr = precomputed_idx_proj;
+            } else {
+                if (prequant_x) {
+                    mv_prequant_into(ip + "index_qk_proj", x, *prequant_x, s_idx_proj.data(), 5 * QsaState::WIDTH);
+                } else {
+                    mv_into(ip + "index_qk_proj", x, s_idx_proj.data(), 5 * QsaState::WIDTH);
                 }
-                softmax_inplace(scores.data(), int(nidx));
-                float* out = s_attn_y.data() + h * B;
-                for (size_t t = 0; t < nidx; ++t) {
-                    const uint16_t* vp = s.values_f16.data() + (size_t(indices[t]) * F + group) * B;
-                    axpy_f16(out, scores[t], vp, B);
-                }
-                for (int j = 0; j < B; ++j) out[j] *= sigmoid(query[B + j]);
+                idx_proj_ptr = s_idx_proj.data();
             }
-        }, 1);
+            idx_qw = vec_ref(ip + "q_layernorm", QsaState::WIDTH).data();
+            idx_kw = vec_ref(ip + "k_layernorm", QsaState::WIDTH).data();
+        }
+        int nidx = qsa_select_keys(s.qsa, idx_proj_ptr, idx_qw, idx_kw, offset,
+                                   rope_cos.data(), rope_sin.data(), rot, cur_pos, context, pool);
+
+        for (int h = 0; h < A; ++h) rotateHead(q + h * 2 * B, qw, cur_pos);
+        const float inv_sqrt_b = 1.f / std::sqrt(float(B));
+        gqa_tiled_attention(q, s.kv, s.qsa.indices.data(), nidx, A, F, B, s_attn_y.data(), pool, inv_sqrt_b);
+        prof_add(prof.attn_core, tc);
+        auto to = prof_now();
         mv_into(p + "o_proj", s_attn_y.data(), out_d, D);
+        prof_add(prof.attn_proj, to);
     }
 
     void attention(const S& p, State& s, const float* x, float* out_d) {
+        auto tp = prof_now();
+        const float* idx_proj_ptr = nullptr;
+        const QuantizedVec* pq_ptr = nullptr;
+        auto run_cpu_qkv = [&]() {
+            if (use_fast_sdot && cpu_features().dotprod && (D % 64 == 0)) {
+                bool use_qsa = (context > 2048 && has_tensor(p + "indexer.index_qk_proj"));
+                bool need_q2 = (get(p + "q_proj").bits == 2) ||
+                               (get(p + "k_proj").bits == 2) ||
+                               (get(p + "v_proj").bits == 2);
+                if (use_qsa) {
+                    need_q2 = need_q2 || (get(p + "indexer.index_qk_proj").bits == 2);
+                }
+                quantize_input(x, D, qv_scratch, need_q2);
+                pq_ptr = &qv_scratch;
+                if (can_fuse_cpu_sdot(p + "q_proj", qv_scratch) &&
+                    can_fuse_cpu_sdot(p + "k_proj", qv_scratch) &&
+                    can_fuse_cpu_sdot(p + "v_proj", qv_scratch)) {
+                    const Matrix* ms[4] = {&get(p + "q_proj"), &get(p + "k_proj"), &get(p + "v_proj"), nullptr};
+                    float* ys[4] = {s_attn_q.data(), s_attn_k.data(), s_attn_v.data(), nullptr};
+                    int nm = 3;
+                    if (use_qsa && can_fuse_cpu_sdot(p + "indexer.index_qk_proj", qv_scratch)) {
+                        ms[3] = &get(p + "indexer.index_qk_proj");
+                        ys[3] = s_idx_proj.data();
+                        nm = 4;
+                        idx_proj_ptr = s_idx_proj.data();
+                    }
+                    run_multi_sdot_prequant(qv_scratch, ms, ys, nm, &pool);
+                } else {
+                    mv_prequant_into(p + "q_proj", x, qv_scratch, s_attn_q.data(), 2 * A * B);
+                    mv_prequant_into(p + "k_proj", x, qv_scratch, s_attn_k.data(), F * B);
+                    mv_prequant_into(p + "v_proj", x, qv_scratch, s_attn_v.data(), F * B);
+                }
+            } else {
+                mv_into(p + "q_proj", x, s_attn_q.data(), 2 * A * B);
+                mv_into(p + "k_proj", x, s_attn_k.data(), F * B);
+                mv_into(p + "v_proj", x, s_attn_v.data(), F * B);
+            }
+        };
 #ifdef DEARQWEN_VULKAN
         bool batched = false;
         if (!gpu_failed && gpu_rt) {
@@ -823,12 +1109,25 @@ struct Engine {
             auto iv = vk_mats.find(p + "v_proj");
             if (iq != vk_mats.end() && ik != vk_mats.end() && iv != vk_mats.end()) {
                 try {
-                    auto batch = gpu_rt->submit_multi_matvec(x, D, {
-                        {&iq->second, s_attn_q.data()},
-                        {&ik->second, s_attn_k.data()},
-                        {&iv->second, s_attn_v.data()},
-                    });
-                    gpu_rt->wait_batch(batch);
+                    bool use_qsa = (context > 2048 && has_tensor(p + "indexer.index_qk_proj"));
+                    auto iidx = use_qsa ? vk_mats.find(p + "indexer.index_qk_proj") : vk_mats.end();
+                    if (use_qsa && iidx != vk_mats.end()) {
+                        auto batch = gpu_rt->submit_multi_matvec(x, D, {
+                            {&iq->second, s_attn_q.data()},
+                            {&ik->second, s_attn_k.data()},
+                            {&iv->second, s_attn_v.data()},
+                            {&iidx->second, s_idx_proj.data()},
+                        });
+                        gpu_rt->wait_batch(batch);
+                        idx_proj_ptr = s_idx_proj.data();
+                    } else {
+                        auto batch = gpu_rt->submit_multi_matvec(x, D, {
+                            {&iq->second, s_attn_q.data()},
+                            {&ik->second, s_attn_k.data()},
+                            {&iv->second, s_attn_v.data()},
+                        });
+                        gpu_rt->wait_batch(batch);
+                    }
                     batched = true;
                 } catch (const exception& e) {
                     fprintf(stderr, "Vulkan attn batch: %s, disabling GPU\n", e.what());
@@ -837,17 +1136,12 @@ struct Engine {
                 }
             }
         }
-        if (!batched) {
-            mv_into(p + "q_proj", x, s_attn_q.data(), 2 * A * B);
-            mv_into(p + "k_proj", x, s_attn_k.data(), F * B);
-            mv_into(p + "v_proj", x, s_attn_v.data(), F * B);
-        }
+        if (!batched) run_cpu_qkv();
 #else
-        mv_into(p + "q_proj", x, s_attn_q.data(), 2 * A * B);
-        mv_into(p + "k_proj", x, s_attn_k.data(), F * B);
-        mv_into(p + "v_proj", x, s_attn_v.data(), F * B);
+        run_cpu_qkv();
 #endif
-        attention_from_qkv(p, s, x, s_attn_q.data(), s_attn_k.data(), s_attn_v.data(), pos, out_d);
+        prof_add(prof.attn_proj, tp);
+        attention_from_qkv(p, s, x, s_attn_q.data(), s_attn_k.data(), s_attn_v.data(), pos, out_d, idx_proj_ptr, pq_ptr);
     }
 
     void expert_cpu(const S& p, const float* x, float* out, int index, bool reuse_qv) {
@@ -858,11 +1152,11 @@ struct Engine {
         s_exp_g.resize(width);
         s_exp_u.resize(width);
         if (use_fast_sdot && gm.bits && cpu_features().dotprod) {
-            if (!reuse_qv) quantize_input(x, D, qv_scratch, gm.bits == 2);
+            if (!reuse_qv) quantize_input(x, D, qv_scratch, gm.bits == 2 || um.bits == 2);
             gm.run_sdot_prequant_into(qv_scratch, s_exp_g.data(), index, &pool);
             um.run_sdot_prequant_into(qv_scratch, s_exp_u.data(), index, &pool);
             for (int i = 0; i < width; ++i) s_exp_g[i] = silu(s_exp_g[i]) * s_exp_u[i];
-            dm.run_sdot_into(s_exp_g.data(), out, index, &pool, qv_scratch, false);
+            dm.run_sdot_into(s_exp_g.data(), out, index, &pool, qv_scratch_down, false);
         } else {
             mv_into(p + "gate_proj", x, s_exp_g.data(), width, index);
             mv_into(p + "up_proj", x, s_exp_u.data(), width, index);
@@ -874,27 +1168,70 @@ struct Engine {
     void moe(int layer_idx, const S& p, const float* x, float* out_d) {
         if (!layer_is_moe[layer_idx]) {
             // Extensible dense SwiGLU MLP path (e.g., future Inkling 2 Mini)
+            auto ts = prof_now();
             expert_cpu(p, x, out_d, 0, false);
+            prof_add(prof.moe_routed, ts);
             return;
         }
-        int total = get(p + "gate").rows;
+        auto trtr = prof_now();
+        const auto& eg = get(p + "switch_mlp.gate_proj");
+        const auto& eu = get(p + "switch_mlp.up_proj");
+        const auto& ed = get(p + "switch_mlp.down_proj");
+        const auto& mgate = get(p + "gate");
+        const auto& mshgate = get(p + "shared_expert_gate");
+        const auto& mshg = get(p + "shared_expert.gate_proj");
+        const auto& mshu = get(p + "shared_expert.up_proj");
+        // Pre-quantize x ONCE for gate, shared_expert_gate, shared_expert.{gate,up}, and all K routed experts!
+        bool pq_x = false;
+        if (use_fast_sdot && cpu_features().dotprod && (D % 64 == 0)) {
+            bool need_q2 = (eg.bits == 2 || eu.bits == 2 || mgate.bits == 2 || mshgate.bits == 2 ||
+                            mshg.bits == 2 || mshu.bits == 2);
+            quantize_input(x, D, qv_scratch, need_q2);
+            pq_x = true;
+        }
+        int total = mgate.rows;
         check(K <= total, "router width");
         s_router.resize(total);
-        mv_into(p + "gate", x, s_router.data(), total);
+        if (pq_x) mv_prequant_into(p + "gate", x, qv_scratch, s_router.data(), total);
+        else mv_into(p + "gate", x, s_router.data(), total);
         check(all_of(s_router.begin(), s_router.end(), [](float t) { return std::isfinite(t); }),
               "router NaN");
-        vector<int> order(total);
-        iota(order.begin(), order.end(), 0);
-        partial_sort(order.begin(), order.begin() + K, order.end(),
+        s_order.resize(total);
+        iota(s_order.begin(), s_order.end(), 0);
+        partial_sort(s_order.begin(), s_order.begin() + K, s_order.end(),
                      [&](int i, int j) { return s_router[i] > s_router[j]; });
-        V weights(K);
-        for (int i = 0; i < K; ++i) weights[i] = s_router[order[i]];
-        softmax(weights);
+        s_weights.resize(K);
+        for (int i = 0; i < K; ++i) s_weights[i] = s_router[s_order[i]];
+        softmax_inplace(s_weights.data(), K);
 
         float sh_gate_val = 0.f;
-        mv_into(p + "shared_expert_gate", x, &sh_gate_val, 1);
+        if (pq_x) mv_prequant_into(p + "shared_expert_gate", x, qv_scratch, &sh_gate_val, 1);
+        else mv_into(p + "shared_expert_gate", x, &sh_gate_val, 1);
         float sh_gate = sigmoid(sh_gate_val);
+        prof_add(prof.moe_router, trtr);
 
+#if defined(__linux__)
+        // Kick off async UFS readahead for the selected Q2 experts while shared_expert runs.
+        {
+            const size_t eg_rb = eg.bits ? (size_t(eg.rows) * size_t(eg.cols) * size_t(eg.bits) / 8) : 0;
+            const size_t eu_rb = eu.bits ? (size_t(eu.rows) * size_t(eu.cols) * size_t(eu.bits) / 8) : 0;
+            const size_t ed_rb = ed.bits ? (size_t(ed.rows) * size_t(ed.cols) * size_t(ed.bits) / 8) : 0;
+            for (int i = 0; i < K; ++i) {
+                int eidx = s_order[i];
+#ifdef DEARQWEN_VULKAN
+                if (!gpu_failed && gpu_rt && gpu_rt->expert_cache.enabled) {
+                    uint64_t key = (uint64_t(layer_idx) << 32) | uint64_t(eidx);
+                    if (gpu_rt->expert_cache_contains(key)) continue;
+                }
+#endif
+                if (eg_rb && eidx < int(eg.banks)) sysmon::advise_willneed(eg.weights.p + size_t(eidx) * eg_rb, eg_rb);
+                if (eu_rb && eidx < int(eu.banks)) sysmon::advise_willneed(eu.weights.p + size_t(eidx) * eu_rb, eu_rb);
+                if (ed_rb && eidx < int(ed.banks)) sysmon::advise_willneed(ed.weights.p + size_t(eidx) * ed_rb, ed_rb);
+            }
+        }
+#endif
+
+        auto tsh = prof_now();
         // Try launching shared_expert ASYNC on Vulkan GPU while CPU runs routed Q2 experts concurrently!
         bool sh_async = false;
 #ifdef DEARQWEN_VULKAN
@@ -917,57 +1254,126 @@ struct Engine {
         }
 #endif
         if (!sh_async) {
-            expert_cpu(p + "shared_expert.", x, s_sh_out.data(), 0, false);
+            expert_cpu(p + "shared_expert.", x, s_sh_out.data(), 0, pq_x);
         }
+        prof_add(prof.moe_shared, tsh);
 
-        // Accumulate routed Q2 experts (using Vulkan Q2 LRU cache when enabled & hit, else CPU SDOT).
+        auto trtd = prof_now();
+        // Accumulate routed Q2 experts (parallel-across-experts on CPU: 1 barrier per layer, L1-hot intermediates!).
         std::fill_n(out_d, D, 0.f);
-        const auto& eg = get(p + "switch_mlp.gate_proj");
-        const auto& eu = get(p + "switch_mlp.up_proj");
-        const auto& ed = get(p + "switch_mlp.down_proj");
-        bool prequant_ready = false;
+        auto run_cpu_experts = [&](const int* exp_ids, const float* exp_ws, int n_cpu) {
+            if (n_cpu <= 0) return;
+            if (n_cpu == 1 || pool.threads() <= 1) {
+                for (int i = 0; i < n_cpu; ++i) {
+                    expert_cpu(p + "switch_mlp.", x, s_exp_y.data(), exp_ids[i], pq_x);
+                    float w = exp_ws[i];
+                    for (int j = 0; j < D; ++j) out_d[j] += w * s_exp_y[j];
+                }
+                return;
+            }
+            const int ew = eg.rows;
+            const bool use_sdot_exp = (pq_x && use_fast_sdot && eg.bits && eu.bits && ed.bits &&
+                                       cpu_features().dotprod && qv_scratch.cols == D &&
+                                       (eg.bits != 2 || qv_scratch.has_q2) &&
+                                       (eu.bits != 2 || qv_scratch.has_q2));
+            if (s_exp_outs.size() < size_t(n_cpu) * D) s_exp_outs.resize(size_t(n_cpu) * D);
+            pool.parallel_for(n_cpu, [&](int ib, int ie) {
+                thread_local V tl_g, tl_u;
+                thread_local QuantizedVec tl_qv_down;
+                if (int(tl_g.size()) < ew) tl_g.resize(ew);
+                if (int(tl_u.size()) < ew) tl_u.resize(ew);
+                for (int i = ib; i < ie; ++i) {
+                    int eidx = exp_ids[i];
+                    float* dst = s_exp_outs.data() + size_t(i) * D;
+                    if (use_sdot_exp) {
+                        eg.run_sdot_prequant_into(qv_scratch, tl_g.data(), eidx, nullptr);
+                        eu.run_sdot_prequant_into(qv_scratch, tl_u.data(), eidx, nullptr);
+                        for (int j = 0; j < ew; ++j) tl_g[j] = silu(tl_g[j]) * tl_u[j];
+                        ed.run_sdot_into(tl_g.data(), dst, eidx, nullptr, tl_qv_down, false);
+                    } else {
+                        eg.run_into(x, tl_g.data(), eidx, nullptr);
+                        eu.run_into(x, tl_u.data(), eidx, nullptr);
+                        for (int j = 0; j < ew; ++j) tl_g[j] = silu(tl_g[j]) * tl_u[j];
+                        ed.run_into(tl_g.data(), dst, eidx, nullptr);
+                    }
+                }
+            }, 1);
+            // Deterministic sequential reduction across experts.
+            for (int i = 0; i < n_cpu; ++i) {
+                const float* src = s_exp_outs.data() + size_t(i) * D;
+                float w = exp_ws[i];
+                for (int j = 0; j < D; ++j) out_d[j] += w * src[j];
+            }
+        };
 #ifdef DEARQWEN_VULKAN
-        // Run routed experts: hits on GPU ExpertCache if available, misses on CPU (and warm cache only on Tier 3).
-        vector<int> cpu_experts;
-        vector<float> cpu_weights;
+        auto disable_gpu = [&](const char* where, const exception& e) {
+            fprintf(stderr, "Vulkan %s: %s, disabling GPU\n", where, e.what());
+            if (gpu_rt) gpu_rt->safe_reset_on_error();
+            gpu_failed = true;
+            vk_mats.clear();
+            gpu_offload_count = 0;
+            gpu_offload_bytes = 0;
+        };
+        // Partition routed experts into GPU cache hits vs CPU misses.
+        s_cpu_exp.clear();
+        s_cpu_w.clear();
         for (int i = 0; i < K; ++i) {
-            int eidx = order[i];
+            int eidx = s_order[i];
             if (!gpu_failed && gpu_rt && gpu_rt->expert_cache.enabled) {
                 uint64_t key = (uint64_t(layer_idx) << 32) | uint64_t(eidx);
-                auto it = gpu_rt->expert_cache.index.find(key);
-                if (it != gpu_rt->expert_cache.index.end()) {
-                    // Cache HIT: wait shared_expert slot if needed, run cached Q2 expert on GPU!
+                if (gpu_rt->expert_cache_contains(key)) {
                     if (sh_async) {
-                        gpu_rt->wait_batch(sh_batch);
                         sh_async = false;
+                        try {
+                            gpu_rt->wait_batch(sh_batch);
+                        } catch (const exception& e) {
+                            disable_gpu("shared wait", e);
+                            expert_cpu(p + "shared_expert.", x, s_sh_out.data(), 0, pq_x);
+                        }
                     }
-                    auto* slot = gpu_rt->expert_cache_get(key, eg, eu, ed, eidx);
-                    auto b = gpu_rt->submit_expert_async(slot->gate, slot->up, slot->down,
-                                                         x, D, s_exp_y.data());
-                    gpu_rt->wait_batch(b);
-                    float w = weights[i];
-                    for (int j = 0; j < D; ++j) out_d[j] += w * s_exp_y[j];
-                    continue;
+                    if (!gpu_failed) {
+                        try {
+                            auto* slot = gpu_rt->expert_cache_get(key, eg, eu, ed, eidx, false);
+                            if (slot) {
+                                auto b = gpu_rt->submit_expert_async(slot->gate, slot->up, slot->down,
+                                                                     x, D, s_exp_y.data());
+                                gpu_rt->wait_batch(b);
+                                float w = s_weights[i];
+                                for (int j = 0; j < D; ++j) out_d[j] += w * s_exp_y[j];
+                                continue;
+                            }
+                        } catch (const exception& e) {
+                            disable_gpu("routed expert", e);
+                        }
+                    }
                 }
             }
-            cpu_experts.push_back(eidx);
-            cpu_weights.push_back(weights[i]);
+            s_cpu_exp.push_back(eidx);
+            s_cpu_w.push_back(s_weights[i]);
         }
-        for (size_t i = 0; i < cpu_experts.size(); ++i) {
-            int eidx = cpu_experts[i];
-            expert_cpu(p + "switch_mlp.", x, s_exp_y.data(), eidx, prequant_ready);
-            prequant_ready = (use_fast_sdot && eg.bits && cpu_features().dotprod);
-            float w = cpu_weights[i];
-            for (int j = 0; j < D; ++j) out_d[j] += w * s_exp_y[j];
-            // Populate Q2 cache on idle after CPU computed it (wait sh_async first if needed).
-            if (!gpu_failed && gpu_rt && gpu_rt->expert_cache.enabled) {
+        run_cpu_experts(s_cpu_exp.data(), s_cpu_w.data(), int(s_cpu_exp.size()));
+        // 2-hit admission: record access / admit misses after CPU computed them.
+        if (!gpu_failed && gpu_rt && gpu_rt->expert_cache.enabled) {
+            for (int eidx : s_cpu_exp) {
+                if (gpu_failed) break;
                 uint64_t key = (uint64_t(layer_idx) << 32) | uint64_t(eidx);
-                if (gpu_rt->expert_cache.index.find(key) == gpu_rt->expert_cache.index.end()) {
+                if (!gpu_rt->expert_cache_contains(key)) {
                     if (sh_async) {
-                        gpu_rt->wait_batch(sh_batch);
                         sh_async = false;
+                        try {
+                            gpu_rt->wait_batch(sh_batch);
+                        } catch (const exception& e) {
+                            disable_gpu("shared wait", e);
+                            expert_cpu(p + "shared_expert.", x, s_sh_out.data(), 0, pq_x);
+                            break;
+                        }
                     }
-                    gpu_rt->expert_cache_get(key, eg, eu, ed, eidx);
+                    try {
+                        gpu_rt->expert_cache_get(key, eg, eu, ed, eidx, false);
+                    } catch (const exception& e) {
+                        disable_gpu("expert admit", e);
+                        break;
+                    }
                 }
             }
         }
@@ -975,50 +1381,67 @@ struct Engine {
             try {
                 gpu_rt->wait_batch(sh_batch);
             } catch (const exception& e) {
-                fprintf(stderr, "Vulkan shared wait: %s, falling back to CPU\n", e.what());
-                gpu_failed = true;
-                vk_mats.clear();
-                expert_cpu(p + "shared_expert.", x, s_sh_out.data(), 0, false);
+                disable_gpu("shared wait", e);
+                expert_cpu(p + "shared_expert.", x, s_sh_out.data(), 0, pq_x);
             }
         }
 #else
-        for (int i = 0; i < K; ++i) {
-            expert_cpu(p + "switch_mlp.", x, s_exp_y.data(), order[i], prequant_ready);
-            prequant_ready = (use_fast_sdot && eg.bits && cpu_features().dotprod);
-            float w = weights[i];
-            for (int j = 0; j < D; ++j) out_d[j] += w * s_exp_y[j];
-        }
+        run_cpu_experts(s_order.data(), s_weights.data(), K);
 #endif
         for (int j = 0; j < D; ++j) out_d[j] += sh_gate * s_sh_out[j];
+        prof_add(prof.moe_routed, trtd);
     }
 
     int step_ex(int id, const uint64_t* ids, bool predict, const SampleParams& sp) {
         auto t0 = chrono::steady_clock::now();
+        if (profile_enabled) prof.reset();
         auto& emb = get("embed_tokens");
         check(pos < context && id >= 0 && id < emb.rows && emb.cols == D, "token / context overflow");
+        auto te = prof_now();
         emb.unpack(id, s_h.data());
         for (int j = 1; j < H; ++j) std::memcpy(s_h.data() + j * D, s_h.data(), size_t(D) * sizeof(float));
+        prof_add(prof.embed, te);
         for (int i = 0; i < L; ++i) {
             S p = "layers." + to_string(i) + ".";
-            if (layer_has_ple[i]) ple(p + "ple.", s_h.data(), ids);
-            mix_into(p + "attn_hyper_connection.", s_h.data(), s_x.data(), s_inject.data());
+            if (layer_has_ple[i]) {
+                auto tp = prof_now();
+                ple(p + "ple.", s_h.data(), ids);
+                prof_add(prof.ple, tp);
+            }
+            {
+                auto th = prof_now();
+                mix_into(p + "attn_hyper_connection.", s_h.data(), s_x.data(), s_inject.data());
+                prof_add(prof.hc_mix, th);
+            }
             if (layer_is_full_attn[i]) attention(p + "self_attn.", state[i], s_x.data(), s_out.data());
             else delta(p + "linear_attn.", state[i], s_x.data(), s_out.data());
             combine(s_h.data(), s_out.data(), s_inject.data());
-            mix_into(p + "mlp_hyper_connection.", s_h.data(), s_x.data(), s_inject.data());
+            {
+                auto th = prof_now();
+                mix_into(p + "mlp_hyper_connection.", s_h.data(), s_x.data(), s_inject.data());
+                prof_add(prof.hc_mix, th);
+            }
             moe(i, p + "mlp.", s_x.data(), s_out.data());
             combine(s_h.data(), s_out.data(), s_inject.data());
         }
         ++pos;
+        maybe_check_mem_pressure(1);
         if (!predict) return 0;
-        mix_into("hyper_connection_mixer.", s_h.data(), s_x.data(), nullptr);
+        {
+            auto th = prof_now();
+            mix_into("hyper_connection_mixer.", s_h.data(), s_x.data(), nullptr);
+            prof_add(prof.hc_mix, th);
+        }
         s_logits.resize(emb.rows);
+        auto tlm = prof_now();
         mv_into("lm_head", s_x.data(), s_logits.data(), emb.rows);
+        prof_add(prof.lm_head, tlm);
         check(all_of(s_logits.begin(), s_logits.end(), [](float t) { return std::isfinite(t); }),
               "invalid logits");
         int tok = sample_from_logits(s_logits, sp, rng_state);
         double sec = chrono::duration<double>(chrono::steady_clock::now() - t0).count();
         if (sec > 0.0) last_decode_tps = 1.0 / sec;
+        if (profile_enabled) prof.print("step", 1, sec * 1000.0);
         return tok;
     }
 
@@ -1028,6 +1451,7 @@ struct Engine {
         if (n <= 0) return 0;
         if (n == 1) return step_ex(tokens[0], ple_ids_16xN, predict_last, sp);
         auto t0 = chrono::steady_clock::now();
+        if (profile_enabled) prof.reset();
         auto& emb = get("embed_tokens");
         check(pos + n <= context, "context overflow in prefill");
         const int HD = H * D;
@@ -1037,11 +1461,13 @@ struct Engine {
         for (int off = 0; off < n; off += chunk_max) {
             int M = std::min(chunk_max, n - off);
             bool is_final_chunk = (off + M == n);
-            V H_buf(size_t(M) * HD);
-            V X_buf(size_t(M) * D);
-            V Out_buf(size_t(M) * D);
-            V Inj_buf(size_t(M) * H);
+            pf.ensure(M, D, HD, H, R, A, F, B, N);
+            V& H_buf = pf.H_buf;
+            V& X_buf = pf.X_buf;
+            V& Out_buf = pf.Out_buf;
+            V& Inj_buf = pf.Inj_buf;
 
+            auto te = prof_now();
             for (int t = 0; t < M; ++t) {
                 int id = tokens[off + t];
                 check(id >= 0 && id < emb.rows, "token overflow in prefill");
@@ -1049,15 +1475,18 @@ struct Engine {
                 emb.unpack(id, hp);
                 for (int j = 1; j < H; ++j) std::memcpy(hp + j * D, hp, size_t(D) * sizeof(float));
             }
+            prof_add(prof.embed, te);
 
             int base_pos = pos;
             for (int i = 0; i < L; ++i) {
                 S p = "layers." + to_string(i) + ".";
                 if (layer_has_ple[i] && ple_ids_16xN) {
+                    auto tp = prof_now();
                     for (int t = 0; t < M; ++t) {
                         ple(p + "ple.", H_buf.data() + size_t(t) * HD,
                             ple_ids_16xN + size_t(off + t) * 16);
                     }
+                    prof_add(prof.ple, tp);
                 }
                 // Batched HC mix
                 auto mix_batch = [&](const S& hpfx, const V& h_in, V& x_out, V* inj_out) {
@@ -1071,20 +1500,22 @@ struct Engine {
                         }
                         return;
                     }
-                    V U(size_t(M) * HD);
-                    std::memcpy(U.data(), h_in.data(), U.size() * sizeof(float));
+                    V& U = pf.U;
+                    std::memcpy(U.data(), h_in.data(), size_t(M) * HD * sizeof(float));
                     for (int t = 0; t < M; ++t) {
                         norm_inplace(U.data() + size_t(t) * HD, HD, hpfx + "hc_norm", D);
                     }
                     int rank = get(hpfx + "input_mix_weight_down").rows;
-                    V Z_all(size_t(M) * rank);
+                    check(rank == R || (inj_out && rank == R + H), "HC rank");
+                    V& Z_all = pf.Z_all;
+                    if (Z_all.size() < size_t(M) * rank) Z_all.resize(size_t(M) * rank);
                     gemm_into(hpfx + "input_mix_weight_down", U.data(), M, Z_all.data(), rank);
-                    V Inj_raw;
+                    V& Inj_raw = pf.Inj_raw;
                     if (inj_out && rank == R) {
-                        Inj_raw.resize(size_t(M) * H);
+                        if (Inj_raw.size() < size_t(M) * H) Inj_raw.resize(size_t(M) * H);
                         gemm_into(hpfx + "block_inject_weight", U.data(), M, Inj_raw.data(), H);
                     }
-                    V Z_r(size_t(M) * R);
+                    V& Z_r = pf.Z_r;
                     for (int t = 0; t < M; ++t) {
                         if (inj_out) {
                             for (int h_i = 0; h_i < H; ++h_i) {
@@ -1094,7 +1525,7 @@ struct Engine {
                         }
                         for (int r = 0; r < R; ++r) Z_r[t * R + r] = silu(Z_all[t * rank + r] / H);
                     }
-                    V G_all(size_t(M) * HD);
+                    V& G_all = pf.G_all;
                     gemm_into(hpfx + "input_mix_weight_up", Z_r.data(), M, G_all.data(), HD);
                     const float inv_h = 1.f / float(H);
                     for (int t = 0; t < M; ++t) {
@@ -1108,17 +1539,35 @@ struct Engine {
                     }
                 };
 
-                mix_batch(p + "attn_hyper_connection.", H_buf, X_buf, &Inj_buf);
+                {
+                    auto th = prof_now();
+                    mix_batch(p + "attn_hyper_connection.", H_buf, X_buf, &Inj_buf);
+                    prof_add(prof.hc_mix, th);
+                }
 
                 if (layer_is_full_attn[i]) {
                     S ap = p + "self_attn.";
-                    V Q(size_t(M) * 2 * A * B), Kbuf(size_t(M) * F * B), Vbuf(size_t(M) * F * B);
+                    S ip = ap + "indexer.";
+                    bool use_qsa = (context > 2048 && has_tensor(ip + "index_qk_proj"));
+                    V& Q = pf.Q;
+                    V& Kbuf = pf.Kbuf;
+                    V& Vbuf = pf.Vbuf;
+                    auto tap = prof_now();
                     gemm_into(ap + "q_proj", X_buf.data(), M, Q.data(), 2 * A * B);
                     gemm_into(ap + "k_proj", X_buf.data(), M, Kbuf.data(), F * B);
                     gemm_into(ap + "v_proj", X_buf.data(), M, Vbuf.data(), F * B);
+                    const float* idx_qw = nullptr;
+                    const float* idx_kw = nullptr;
+                    if (use_qsa) {
+                        gemm_into(ip + "index_qk_proj", X_buf.data(), M, pf.idx_proj.data(), 5 * QsaState::WIDTH);
+                        idx_qw = vec_ref(ip + "q_layernorm", QsaState::WIDTH).data();
+                        idx_kw = vec_ref(ip + "k_layernorm", QsaState::WIDTH).data();
+                    }
+                    prof_add(prof.attn_proj, tap);
+                    auto tac = prof_now();
                     const auto& qw = vec_ref(ap + "q_norm", B);
                     const auto& kw = vec_ref(ap + "k_norm", B);
-                    V Y(size_t(M) * A * B, 0.f);
+                    V& Y = pf.Y_attn;
                     const float inv_sqrt_b = 1.f / std::sqrt(float(B));
                     for (int t = 0; t < M; ++t) {
                         int cur_pos = base_pos + t;
@@ -1126,45 +1575,39 @@ struct Engine {
                         float* kt = Kbuf.data() + size_t(t) * F * B;
                         float* vt = Vbuf.data() + size_t(t) * F * B;
                         for (int h = 0; h < F; ++h) rotateHead(kt + h * B, kw, cur_pos);
-                        append_kv_f16(state[i], kt, vt);
-                        auto indices = selectKeys(ap + "indexer.", state[i], X_buf.data() + size_t(t) * D, cur_pos);
-                        const size_t nidx = indices.size();
+                        state[i].kv.append(kt, vt);
+                        const float* idx_p = use_qsa ? (pf.idx_proj.data() + size_t(t) * 5 * QsaState::WIDTH) : nullptr;
+                        int nidx = qsa_select_keys(state[i].qsa, idx_p, idx_qw, idx_kw, offset,
+                                                   rope_cos.data(), rope_sin.data(), rot, cur_pos, context, pool);
+                        for (int h = 0; h < A; ++h) rotateHead(qt + h * 2 * B, qw, cur_pos);
                         float* yt = Y.data() + size_t(t) * A * B;
-                        pool.parallel_for(A, [&](int h_begin, int h_end) {
-                            V scores(nidx);
-                            for (int h = h_begin; h < h_end; ++h) {
-                                float* query = qt + h * 2 * B;
-                                rotateHead(query, qw, cur_pos);
-                                int group = h / (A / F);
-                                for (size_t k_i = 0; k_i < nidx; ++k_i) {
-                                    const uint16_t* kp = state[i].keys_f16.data() + (size_t(indices[k_i]) * F + group) * B;
-                                    scores[k_i] = dot_f16(query, kp, B) * inv_sqrt_b;
-                                }
-                                softmax_inplace(scores.data(), int(nidx));
-                                float* out = yt + h * B;
-                                for (size_t k_i = 0; k_i < nidx; ++k_i) {
-                                    const uint16_t* vp = state[i].values_f16.data() + (size_t(indices[k_i]) * F + group) * B;
-                                    axpy_f16(out, scores[k_i], vp, B);
-                                }
-                                for (int j = 0; j < B; ++j) out[j] *= sigmoid(query[B + j]);
-                            }
-                        }, 1);
+                        gqa_tiled_attention(qt, state[i].kv, state[i].qsa.indices.data(), nidx,
+                                            A, F, B, yt, pool, inv_sqrt_b);
                     }
+                    prof_add(prof.attn_core, tac);
+                    auto tao = prof_now();
                     gemm_into(ap + "o_proj", Y.data(), M, Out_buf.data(), D);
+                    prof_add(prof.attn_proj, tao);
                 } else {
                     S dp = p + "linear_attn.";
-                    V QKV(size_t(M) * 4 * D), Z(size_t(M) * 2 * D);
-                    V Abuf(size_t(M) * 2 * N), Bbuf(size_t(M) * 2 * N);
+                    V& QKV = pf.QKV;
+                    V& Z = pf.Z;
+                    V& Abuf = pf.Abuf;
+                    V& Bbuf = pf.Bbuf;
+                    auto tdp = prof_now();
                     gemm_into(dp + "in_proj_qkv", X_buf.data(), M, QKV.data(), 4 * D);
                     gemm_into(dp + "in_proj_z", X_buf.data(), M, Z.data(), 2 * D);
                     gemm_into(dp + "in_proj_a", X_buf.data(), M, Abuf.data(), 2 * N);
                     gemm_into(dp + "in_proj_b", X_buf.data(), M, Bbuf.data(), 2 * N);
+                    prof_add(prof.delta_proj, tdp);
 
+                    auto tdr = prof_now();
                     const auto& logA = vec_ref(dp + "A_log", 2 * N);
                     const auto& dt = vec_ref(dp + "dt_bias", 2 * N);
                     const auto& wn = vec_ref(dp + "norm", E);
                     if (state[i].memory.empty()) state[i].memory.assign(size_t(2 * N) * E * E, 0.f);
-                    V Y(size_t(M) * 2 * D, 0.f);
+                    V& Y = pf.Y_delta;
+                    std::fill_n(Y.data(), size_t(M) * 2 * D, 0.f);
                     const float inv_sqrt_e = 1.f / std::sqrt(float(E));
                     for (int t = 0; t < M; ++t) {
                         float* qkv = QKV.data() + size_t(t) * 4 * D;
@@ -1214,7 +1657,10 @@ struct Engine {
                             }
                         }, std::max(1, (2 * N) / pool.threads()));
                     }
+                    prof_add(prof.delta_rec, tdr);
+                    auto tdo = prof_now();
                     gemm_into(dp + "out_proj", Y.data(), M, Out_buf.data(), D);
+                    prof_add(prof.delta_proj, tdo);
                 }
                 for (int t = 0; t < M; ++t) {
                     combine(H_buf.data() + size_t(t) * HD, Out_buf.data() + size_t(t) * D,
@@ -1222,25 +1668,40 @@ struct Engine {
                 }
 
                 // MLP / MoE batched across chunk M
-                mix_batch(p + "mlp_hyper_connection.", H_buf, X_buf, &Inj_buf);
+                {
+                    auto th = prof_now();
+                    mix_batch(p + "mlp_hyper_connection.", H_buf, X_buf, &Inj_buf);
+                    prof_add(prof.hc_mix, th);
+                }
                 S mp = p + "mlp.";
                 if (!layer_is_moe[i]) {
+                    auto tm = prof_now();
                     int width = get(mp + "gate_proj").rows;
-                    V G(size_t(M) * width), U(size_t(M) * width);
-                    gemm_into(mp + "gate_proj", X_buf.data(), M, G.data(), width);
-                    gemm_into(mp + "up_proj", X_buf.data(), M, U.data(), width);
-                    for (size_t k_i = 0; k_i < G.size(); ++k_i) G[k_i] = silu(G[k_i]) * U[k_i];
-                    gemm_into(mp + "down_proj", G.data(), M, Out_buf.data(), D);
+                    size_t need = size_t(M) * width;
+                    if (pf.mlp_G.size() < need) pf.mlp_G.resize(need);
+                    if (pf.mlp_U.size() < need) pf.mlp_U.resize(need);
+                    gemm_into(mp + "gate_proj", X_buf.data(), M, pf.mlp_G.data(), width);
+                    gemm_into(mp + "up_proj", X_buf.data(), M, pf.mlp_U.data(), width);
+                    for (size_t k_i = 0; k_i < need; ++k_i) pf.mlp_G[k_i] = silu(pf.mlp_G[k_i]) * pf.mlp_U[k_i];
+                    gemm_into(mp + "down_proj", pf.mlp_G.data(), M, Out_buf.data(), D);
+                    prof_add(prof.moe_routed, tm);
                 } else {
+                    auto trtr = prof_now();
                     int total = get(mp + "gate").rows;
-                    V Router(size_t(M) * total);
-                    V ShGate(M);
+                    check(K <= total, "router width");
+                    if (pf.Router.size() < size_t(M) * total) pf.Router.resize(size_t(M) * total);
+                    if (pf.ShGate.size() < size_t(M)) pf.ShGate.resize(size_t(M));
+                    if (pf.ShOut.size() < size_t(M) * D) pf.ShOut.resize(size_t(M) * D);
+                    V& Router = pf.Router;
+                    V& ShGate = pf.ShGate;
+                    V& ShOut = pf.ShOut;
                     gemm_into(mp + "gate", X_buf.data(), M, Router.data(), total);
                     gemm_into(mp + "shared_expert_gate", X_buf.data(), M, ShGate.data(), 1);
+                    prof_add(prof.moe_router, trtr);
 
+                    auto tsh = prof_now();
                     // Batched shared_expert
                     int sh_w = get(mp + "shared_expert.gate_proj").rows;
-                    V ShOut(size_t(M) * D);
                     bool sh_gpu = false;
 #ifdef DEARQWEN_VULKAN
                     if (!gpu_failed && gpu_rt) {
@@ -1261,11 +1722,13 @@ struct Engine {
                     }
 #endif
                     if (!sh_gpu) {
-                        V G(size_t(M) * sh_w), U(size_t(M) * sh_w);
-                        gemm_into(mp + "shared_expert.gate_proj", X_buf.data(), M, G.data(), sh_w);
-                        gemm_into(mp + "shared_expert.up_proj", X_buf.data(), M, U.data(), sh_w);
-                        for (size_t k_i = 0; k_i < G.size(); ++k_i) G[k_i] = silu(G[k_i]) * U[k_i];
-                        gemm_into(mp + "shared_expert.down_proj", G.data(), M, ShOut.data(), D);
+                        size_t need = size_t(M) * sh_w;
+                        if (pf.sh_G.size() < need) pf.sh_G.resize(need);
+                        if (pf.sh_U.size() < need) pf.sh_U.resize(need);
+                        gemm_into(mp + "shared_expert.gate_proj", X_buf.data(), M, pf.sh_G.data(), sh_w);
+                        gemm_into(mp + "shared_expert.up_proj", X_buf.data(), M, pf.sh_U.data(), sh_w);
+                        for (size_t k_i = 0; k_i < need; ++k_i) pf.sh_G[k_i] = silu(pf.sh_G[k_i]) * pf.sh_U[k_i];
+                        gemm_into(mp + "shared_expert.down_proj", pf.sh_G.data(), M, ShOut.data(), D);
                     }
 
                     // Initialize Out_buf with gated shared expert output
@@ -1275,22 +1738,28 @@ struct Engine {
                         float* op_t = Out_buf.data() + size_t(t) * D;
                         for (int j = 0; j < D; ++j) op_t[j] = g * sp_t[j];
                     }
+                    prof_add(prof.moe_shared, tsh);
 
-                    // Group routed tokens by expert ID so each active Q2 expert runs ONCE per chunk!
-                    unordered_map<int, vector<pair<int, float>>> by_expert;
-                    vector<int> order(total);
-                    V weights(K);
+                    auto trtd = prof_now();
+                    // Group routed tokens by expert ID using reusable buckets (zero heap allocs!).
+                    if (int(pf.by_expert.size()) < total) pf.by_expert.resize(total);
+                    for (int eidx : pf.active_experts) pf.by_expert[eidx].clear();
+                    pf.active_experts.clear();
+                    s_order.resize(total);
+                    s_weights.resize(K);
                     for (int t = 0; t < M; ++t) {
                         float* rptr = Router.data() + size_t(t) * total;
                         check(all_of(rptr, rptr + total, [](float v) { return std::isfinite(v); }),
                               "router NaN");
-                        iota(order.begin(), order.end(), 0);
-                        partial_sort(order.begin(), order.begin() + K, order.end(),
+                        iota(s_order.begin(), s_order.end(), 0);
+                        partial_sort(s_order.begin(), s_order.begin() + K, s_order.end(),
                                      [&](int a, int b) { return rptr[a] > rptr[b]; });
-                        for (int k_i = 0; k_i < K; ++k_i) weights[k_i] = rptr[order[k_i]];
-                        softmax(weights);
+                        for (int k_i = 0; k_i < K; ++k_i) s_weights[k_i] = rptr[s_order[k_i]];
+                        softmax_inplace(s_weights.data(), K);
                         for (int k_i = 0; k_i < K; ++k_i) {
-                            by_expert[order[k_i]].emplace_back(t, weights[k_i]);
+                            int eidx = s_order[k_i];
+                            if (pf.by_expert[eidx].empty()) pf.active_experts.push_back(eidx);
+                            pf.by_expert[eidx].emplace_back(t, s_weights[k_i]);
                         }
                     }
 
@@ -1298,44 +1767,130 @@ struct Engine {
                     const auto& eu = get(mp + "switch_mlp.up_proj");
                     const auto& ed = get(mp + "switch_mlp.down_proj");
                     int ew = eg.rows;
-                    V ExX, ExG, ExU, ExY;
-                    for (const auto& [eidx, routes] : by_expert) {
+                    V& ExX = pf.ExX;
+                    V& ExG = pf.ExG;
+                    V& ExU = pf.ExU;
+                    V& ExY = pf.ExY;
+                    pf.cpu_experts.clear();
+                    pf.cpu_off.clear();
+                    size_t total_cpu_tok = 0;
+                    for (int eidx : pf.active_experts) {
+                        const auto& routes = pf.by_expert[eidx];
                         int bn = int(routes.size());
-                        ExX.resize(size_t(bn) * D);
-                        ExY.resize(size_t(bn) * D);
-                        for (int k_i = 0; k_i < bn; ++k_i) {
-                            std::memcpy(ExX.data() + size_t(k_i) * D,
-                                        X_buf.data() + size_t(routes[k_i].first) * D,
-                                        size_t(D) * sizeof(float));
-                        }
                         bool ran_gpu = false;
 #ifdef DEARQWEN_VULKAN
-                        if (!gpu_failed && gpu_rt && gpu_rt->expert_cache.enabled && bn >= 2) {
+                        if (!gpu_failed && gpu_rt && gpu_rt->expert_cache.enabled) {
                             uint64_t key = (uint64_t(i) << 32) | uint64_t(eidx);
-                            auto* slot = gpu_rt->expert_cache_get(key, eg, eu, ed, eidx);
-                            if (slot) {
-                                gpu_rt->run_expert_gemm(slot->gate, slot->up, slot->down,
-                                                        ExX.data(), bn, ExY.data());
-                                ran_gpu = true;
+                            try {
+                                if (bn >= 2) {
+                                    auto* slot = gpu_rt->expert_cache_get(key, eg, eu, ed, eidx, true);
+                                    if (slot) {
+                                        if (ExX.size() < size_t(bn) * D) ExX.resize(size_t(bn) * D);
+                                        if (ExY.size() < size_t(bn) * D) ExY.resize(size_t(bn) * D);
+                                        for (int k_i = 0; k_i < bn; ++k_i) {
+                                            std::memcpy(ExX.data() + size_t(k_i) * D,
+                                                        X_buf.data() + size_t(routes[k_i].first) * D,
+                                                        size_t(D) * sizeof(float));
+                                        }
+                                        gpu_rt->run_expert_gemm(slot->gate, slot->up, slot->down,
+                                                                ExX.data(), bn, ExY.data());
+                                        for (int k_i = 0; k_i < bn; ++k_i) {
+                                            int t = routes[k_i].first;
+                                            float w = routes[k_i].second;
+                                            const float* src = ExY.data() + size_t(k_i) * D;
+                                            float* dst = Out_buf.data() + size_t(t) * D;
+                                            for (int j = 0; j < D; ++j) dst[j] += w * src[j];
+                                        }
+                                        ran_gpu = true;
+                                    }
+                                } else {
+                                    gpu_rt->expert_cache_record_access(key);
+                                }
+                            } catch (const exception& e) {
+                                fprintf(stderr, "Vulkan expert GEMM: %s, disabling GPU\n", e.what());
+                                gpu_rt->safe_reset_on_error();
+                                gpu_failed = true;
+                                vk_mats.clear();
+                                gpu_offload_count = 0;
+                                gpu_offload_bytes = 0;
+                                ran_gpu = false;
                             }
                         }
 #endif
                         if (!ran_gpu) {
-                            ExG.resize(size_t(bn) * ew);
-                            ExU.resize(size_t(bn) * ew);
-                            eg.gemm_into(ExX.data(), bn, ExG.data(), eidx, &pool, use_fast_sdot);
-                            eu.gemm_into(ExX.data(), bn, ExU.data(), eidx, &pool, use_fast_sdot);
-                            for (size_t k_i = 0; k_i < ExG.size(); ++k_i) ExG[k_i] = silu(ExG[k_i]) * ExU[k_i];
-                            ed.gemm_into(ExG.data(), bn, ExY.data(), eidx, &pool, use_fast_sdot);
-                        }
-                        for (int k_i = 0; k_i < bn; ++k_i) {
-                            int t = routes[k_i].first;
-                            float w = routes[k_i].second;
-                            const float* src = ExY.data() + size_t(k_i) * D;
-                            float* dst = Out_buf.data() + size_t(t) * D;
-                            for (int j = 0; j < D; ++j) dst[j] += w * src[j];
+                            pf.cpu_experts.push_back(eidx);
+                            pf.cpu_off.push_back(total_cpu_tok);
+                            total_cpu_tok += size_t(bn);
                         }
                     }
+                    const int n_cpu = int(pf.cpu_experts.size());
+                    if (n_cpu == 1 || (n_cpu > 0 && pool.threads() <= 1)) {
+                        for (int ci = 0; ci < n_cpu; ++ci) {
+                            int eidx = pf.cpu_experts[ci];
+                            const auto& routes = pf.by_expert[eidx];
+                            int bn = int(routes.size());
+                            if (ExX.size() < size_t(bn) * D) ExX.resize(size_t(bn) * D);
+                            if (ExY.size() < size_t(bn) * D) ExY.resize(size_t(bn) * D);
+                            for (int k_i = 0; k_i < bn; ++k_i) {
+                                std::memcpy(ExX.data() + size_t(k_i) * D,
+                                            X_buf.data() + size_t(routes[k_i].first) * D,
+                                            size_t(D) * sizeof(float));
+                            }
+                            size_t need = size_t(bn) * ew;
+                            if (ExG.size() < need) ExG.resize(need);
+                            if (ExU.size() < need) ExU.resize(need);
+                            eg.gemm_into(ExX.data(), bn, ExG.data(), eidx, &pool, use_fast_sdot);
+                            eu.gemm_into(ExX.data(), bn, ExU.data(), eidx, &pool, use_fast_sdot);
+                            for (size_t k_i = 0; k_i < need; ++k_i) ExG[k_i] = silu(ExG[k_i]) * ExU[k_i];
+                            ed.gemm_into(ExG.data(), bn, ExY.data(), eidx, &pool, use_fast_sdot);
+                            for (int k_i = 0; k_i < bn; ++k_i) {
+                                int t = routes[k_i].first;
+                                float w = routes[k_i].second;
+                                const float* src = ExY.data() + size_t(k_i) * D;
+                                float* dst = Out_buf.data() + size_t(t) * D;
+                                for (int j = 0; j < D; ++j) dst[j] += w * src[j];
+                            }
+                        }
+                    } else if (n_cpu > 1) {
+                        if (pf.ExAllY.size() < total_cpu_tok * D) pf.ExAllY.resize(total_cpu_tok * D);
+                        pool.parallel_for(n_cpu, [&](int ib, int ie) {
+                            thread_local V tl_X, tl_G, tl_U;
+                            for (int ci = ib; ci < ie; ++ci) {
+                                int eidx = pf.cpu_experts[ci];
+                                const auto& routes = pf.by_expert[eidx];
+                                int bn = int(routes.size());
+                                size_t need_x = size_t(bn) * D;
+                                size_t need_w = size_t(bn) * ew;
+                                if (tl_X.size() < need_x) tl_X.resize(need_x);
+                                if (tl_G.size() < need_w) tl_G.resize(need_w);
+                                if (tl_U.size() < need_w) tl_U.resize(need_w);
+                                for (int k_i = 0; k_i < bn; ++k_i) {
+                                    std::memcpy(tl_X.data() + size_t(k_i) * D,
+                                                X_buf.data() + size_t(routes[k_i].first) * D,
+                                                size_t(D) * sizeof(float));
+                                }
+                                float* dst_y = pf.ExAllY.data() + pf.cpu_off[ci] * D;
+                                eg.gemm_into(tl_X.data(), bn, tl_G.data(), eidx, nullptr, use_fast_sdot);
+                                eu.gemm_into(tl_X.data(), bn, tl_U.data(), eidx, nullptr, use_fast_sdot);
+                                for (size_t k_i = 0; k_i < need_w; ++k_i) tl_G[k_i] = silu(tl_G[k_i]) * tl_U[k_i];
+                                ed.gemm_into(tl_G.data(), bn, dst_y, eidx, nullptr, use_fast_sdot);
+                            }
+                        }, 1);
+                        for (int ci = 0; ci < n_cpu; ++ci) {
+                            int eidx = pf.cpu_experts[ci];
+                            const auto& routes = pf.by_expert[eidx];
+                            int bn = int(routes.size());
+                            const float* base_y = pf.ExAllY.data() + pf.cpu_off[ci] * D;
+                            for (int k_i = 0; k_i < bn; ++k_i) {
+                                int t = routes[k_i].first;
+                                float w = routes[k_i].second;
+                                const float* src = base_y + size_t(k_i) * D;
+                                float* dst = Out_buf.data() + size_t(t) * D;
+                                for (int j = 0; j < D; ++j) dst[j] += w * src[j];
+                            }
+                        }
+                    }
+                    prof_add(prof.moe_routed, trtd);
                 }
                 for (int t = 0; t < M; ++t) {
                     combine(H_buf.data() + size_t(t) * HD, Out_buf.data() + size_t(t) * D,
@@ -1343,10 +1898,17 @@ struct Engine {
                 }
             }
             pos += M;
+            maybe_check_mem_pressure(M);
             if (is_final_chunk && predict_last) {
-                mix_into("hyper_connection_mixer.", H_buf.data() + size_t(M - 1) * HD, s_x.data(), nullptr);
+                {
+                    auto th = prof_now();
+                    mix_into("hyper_connection_mixer.", H_buf.data() + size_t(M - 1) * HD, s_x.data(), nullptr);
+                    prof_add(prof.hc_mix, th);
+                }
                 s_logits.resize(emb.rows);
+                auto tlm = prof_now();
                 mv_into("lm_head", s_x.data(), s_logits.data(), emb.rows);
+                prof_add(prof.lm_head, tlm);
                 check(all_of(s_logits.begin(), s_logits.end(), [](float v) { return std::isfinite(v); }),
                       "invalid logits");
                 last_tok = sample_from_logits(s_logits, sp, rng_state);
@@ -1354,6 +1916,7 @@ struct Engine {
         }
         double sec = chrono::duration<double>(chrono::steady_clock::now() - t0).count();
         if (sec > 0.0) last_prefill_tps = double(n) / sec;
+        if (profile_enabled) prof.print("prefill", n, sec * 1000.0);
         return last_tok;
     }
 
@@ -1362,17 +1925,100 @@ struct Engine {
         return step_ex(id, ids, predict, greedy);
     }
 
+    void advise_cold_ple() {
+        for (const auto& m : table) {
+            size_t bytes = m.bits ? (size_t(m.rows) * size_t(m.cols) * size_t(m.bits) / 8)
+                                  : (size_t(m.rows) * size_t(m.cols) * (m.weights.type < 2 ? 2 : 4));
+            sysmon::advise_dontneed(m.weights.p, bytes);
+        }
+    }
+
+    int relieve_memory() {
+#ifdef DEARQWEN_VULKAN
+        if (gpu_rt && !gpu_failed) {
+            gpu_rt->trim_expert_cache(0);
+        }
+#endif
+        ple_cache.trim(ple_cache.capacity / 2);
+        advise_cold_ple();
+        ++mem_pressure_events;
+        return int(mem_pressure_events);
+    }
+
+    void maybe_check_mem_pressure(int tokens_added) {
+        tokens_since_mem_check += uint64_t(std::max(0, tokens_added));
+        if (tokens_since_mem_check >= 64) {
+            tokens_since_mem_check = 0;
+            auto sys = sysmon::read_stats();
+            if (sys.mem_avail_mb > 0 && sys.mem_avail_mb < 1536) {
+                relieve_memory();
+            }
+        }
+    }
+
+    int save_snapshot() {
+        snap.layers.resize(L);
+        for (int i = 0; i < L; ++i) {
+            auto& dst = snap.layers[i];
+            const auto& src = state[i];
+            dst.conv.resize(src.conv.size());
+            if (!src.conv.empty())
+                std::memcpy(dst.conv.data(), src.conv.data(), src.conv.size() * sizeof(float));
+            dst.memory.resize(src.memory.size());
+            if (!src.memory.empty())
+                std::memcpy(dst.memory.data(), src.memory.data(), src.memory.size() * sizeof(float));
+            dst.kv_len = src.kv.len();
+            if (layer_is_full_attn[i]) {
+                src.qsa.snapshot_to(dst.qsa_snap);
+            } else {
+                dst.qsa_snap.valid = false;
+            }
+        }
+        snap.lexical.resize(lexical.size());
+        if (!lexical.empty())
+            std::memcpy(snap.lexical.data(), lexical.data(), lexical.size() * sizeof(float));
+        snap.pos = pos;
+        snap.valid = true;
+        return pos;
+    }
+
+    int restore_snapshot() {
+        if (!snap.valid || int(snap.layers.size()) != L) return -1;
+        for (int i = 0; i < L; ++i) {
+            const auto& src = snap.layers[i];
+            auto& dst = state[i];
+            dst.conv.resize(src.conv.size());
+            if (!src.conv.empty())
+                std::memcpy(dst.conv.data(), src.conv.data(), src.conv.size() * sizeof(float));
+            dst.memory.resize(src.memory.size());
+            if (!src.memory.empty())
+                std::memcpy(dst.memory.data(), src.memory.data(), src.memory.size() * sizeof(float));
+            if (layer_is_full_attn[i]) {
+                dst.kv.truncate(src.kv_len);
+                if (src.qsa_snap.valid) dst.qsa.restore_from(src.qsa_snap);
+            }
+        }
+        lexical.resize(snap.lexical.size());
+        if (!snap.lexical.empty())
+            std::memcpy(lexical.data(), snap.lexical.data(), snap.lexical.size() * sizeof(float));
+        pos = snap.pos;
+        return pos;
+    }
+
     void reset() {
         for (auto& s : state) s.clear();
         lexical.clear();
         pos = 0;
+        snap.valid = false;
+        tokens_since_mem_check = 0;
     }
 
 #ifdef DEARQWEN_VULKAN
-    void populate_vulkan_tier(int tier, const S& mode, size_t vram_mb) {
+    void populate_vulkan_tier(int tier, const S& mode, size_t vram_mb, bool release_mmap = true) {
         vk_mats.clear();
         gpu_offload_count = 0;
         gpu_offload_bytes = 0;
+        gpu_hc_fused = 0;
         gpu_failed = false;
         gpu_rt.reset();
         vk_tier = tier;
@@ -1430,7 +2076,7 @@ struct Engine {
             size_t est = gpu::Runtime::estimate_matrix_bytes(m);
             if (!gpu_rt->can_fit_more(est)) return false;
             try {
-                auto gm = gpu_rt->upload_matrix(m, true, true);
+                auto gm = gpu_rt->upload_matrix(m, true, release_mmap);
                 gpu_offload_bytes += gm.gpu_bytes;
                 ++gpu_offload_count;
                 vk_mats.emplace(name, std::move(gm));
@@ -1441,23 +2087,29 @@ struct Engine {
             }
         };
 
-        // Tier 1: attention projections only
-        for (int i = 0; i < L; ++i) {
-            S p = "layers." + to_string(i) + ".";
-            if (layer_is_full_attn[i]) {
-                try_upload(p + "self_attn.q_proj");
-                try_upload(p + "self_attn.k_proj");
-                try_upload(p + "self_attn.v_proj");
-                try_upload(p + "self_attn.o_proj");
-                try_upload(p + "self_attn.indexer.index_qk_proj");
-            } else {
-                try_upload(p + "linear_attn.in_proj_qkv");
-                try_upload(p + "linear_attn.in_proj_z");
-                try_upload(p + "linear_attn.out_proj");
+        // Tier 1: lm_head only (single large submit/token — beats CPU on Adreno 750!).
+        if (tier >= 1) {
+            try_upload("lm_head");
+        }
+        // Tier 2: attention projections + lm_head
+        if (tier >= 2) {
+            for (int i = 0; i < L; ++i) {
+                S p = "layers." + to_string(i) + ".";
+                if (layer_is_full_attn[i]) {
+                    try_upload(p + "self_attn.q_proj");
+                    try_upload(p + "self_attn.k_proj");
+                    try_upload(p + "self_attn.v_proj");
+                    try_upload(p + "self_attn.o_proj");
+                    try_upload(p + "self_attn.indexer.index_qk_proj");
+                } else {
+                    try_upload(p + "linear_attn.in_proj_qkv");
+                    try_upload(p + "linear_attn.in_proj_z");
+                    try_upload(p + "linear_attn.out_proj");
+                }
             }
         }
-        if (tier >= 2) {
-            // Tier 2: ALL dense Q8 projections (shared_expert, HC, PLE, gate, lm_head)
+        // Tier 3: ALL dense Q8 projections (shared_expert, HC, PLE, gate, lm_head)
+        if (tier >= 3) {
             for (int i = 0; i < L; ++i) {
                 S p = "layers." + to_string(i) + ".";
                 if (layer_is_moe[i]) {
@@ -1477,9 +2129,9 @@ struct Engine {
             }
             try_upload("hyper_connection_mixer.input_mix_weight_down");
             try_upload("hyper_connection_mixer.input_mix_weight_up");
-            try_upload("lm_head");
         }
-        if (tier >= 3 && layer_is_moe[0]) {
+        // Tier 4: ALL dense Q8 + Q2 ExpertCache
+        if (tier >= 4 && layer_is_moe[0]) {
             const auto& eg = get("layers.0.mlp.switch_mlp.gate_proj");
             const auto& ed = get("layers.0.mlp.switch_mlp.down_proj");
             gpu_rt->init_expert_cache(eg, ed, 1536ull * 1024 * 1024);
@@ -1511,12 +2163,15 @@ struct Engine {
     }
 
     S profile_signature() const {
-        return gpu_device_name + "|" + cpu_isa_string() + "|" + to_string(cpu_features().cores) +
+        return S(GPU_NAME) + "|" + cpu_isa_string() + "|" + to_string(cpu_features().cores) +
                "|D" + to_string(D) + "L" + to_string(L) + "K" + to_string(K);
     }
 
     void tune_ex(int requested_threads, const S& mode, size_t vram_mb,
                  const S& profile_path, bool retune) {
+#ifndef DEARQWEN_VULKAN
+        (void)vram_mb;
+#endif
         init_metadata();
         graphs.clear();
         gpu_offload_count = 0;
@@ -1524,7 +2179,7 @@ struct Engine {
         gpu_failed = false;
 
         // Check saved tuning profile first when in auto mode.
-        int saved_threads = 0, saved_tier = -1, saved_chunk = 16;
+        int saved_threads = 0, saved_tier = -1, saved_chunk = 64;
         if (mode == "auto" && !retune && !profile_path.empty()) {
             ifstream f(profile_path);
             if (f.is_open()) {
@@ -1534,7 +2189,7 @@ struct Engine {
                 if (extract_json_str(content, "signature") == profile_signature()) {
                     saved_threads = extract_json_int(content, "threads", 0);
                     saved_tier = extract_json_int(content, "tier", -1);
-                    saved_chunk = extract_json_int(content, "prefill_chunk", 16);
+                    saved_chunk = extract_json_int(content, "prefill_chunk", 64);
                     if (saved_threads >= 1) {
                         fprintf(stderr, "Loaded tuning profile: threads=%d tier=%d chunk=%d\n",
                                 saved_threads, saved_tier, saved_chunk);
@@ -1543,18 +2198,19 @@ struct Engine {
             }
         }
 
-        // Thread count selection
+        // Thread count selection (capped to fast_cores() to avoid little cores halving LPDDR5X BW!).
+        const int fc = ThreadPool::fast_cores();
         vector<int> candidates;
         if (requested_threads > 0) {
             candidates = {requested_threads};
         } else if (saved_threads > 0) {
             candidates = {saved_threads};
-        } else if (cpu_features().cores >= 6) {
-            candidates = {4, 6, std::min(8, cpu_features().cores)};
-            sort(candidates.begin(), candidates.end());
-            candidates.erase(unique(candidates.begin(), candidates.end()), candidates.end());
+        } else if (fc >= 6) {
+            candidates = {4, 5, 6};
+        } else if (fc >= 4) {
+            candidates = {std::max(1, fc - 1), fc};
         } else {
-            candidates = {1, std::max(1, std::min(2, cpu_features().cores))};
+            candidates = {1, std::max(1, std::min(2, fc))};
             if (candidates[0] == candidates[1]) candidates.resize(1);
         }
 
@@ -1604,7 +2260,11 @@ struct Engine {
         }
         cpuThreads = chosen_threads;
         pool.set_threads(chosen_threads);
-        prefillChunk = std::clamp(saved_chunk, 4, 32);
+        prefillChunk = std::clamp(saved_chunk, 4, 64);
+        if (string cenv = dq_getenv("DEARQWEN_PREFILL_CHUNK"); !cenv.empty()) {
+            int cv = std::atoi(cenv.c_str());
+            if (cv >= 1) prefillChunk = std::clamp(cv, 1, 64);
+        }
         fprintf(stderr, "CPU selected: %d threads (ISA: %s)\n", chosen_threads, cpu_isa_string().c_str());
 
 #ifdef DEARQWEN_VULKAN
@@ -1612,21 +2272,22 @@ struct Engine {
             int chosen_tier = 0;
             try {
                 if (saved_tier >= 0 && mode == "auto" && !retune) {
-                    populate_vulkan_tier(saved_tier, mode, vram_mb);
+                    populate_vulkan_tier(saved_tier, mode, vram_mb, true);
                     chosen_tier = saved_tier;
                 } else if (mode == "gpu") {
-                    populate_vulkan_tier(2, mode, vram_mb);
-                    chosen_tier = 2;
-                } else if (mode == "hybrid") {
-                    populate_vulkan_tier(3, mode, vram_mb);
+                    populate_vulkan_tier(3, mode, vram_mb, true);
                     chosen_tier = 3;
+                } else if (mode == "hybrid") {
+                    populate_vulkan_tier(4, mode, vram_mb, true);
+                    chosen_tier = 4;
                 } else {
                     // End-to-end auto-tuning across CPU and Vulkan tiers!
+                    // Keep release_mmap=false during speculative probing so Tier 0 keeps dense pages warm!
                     double cpu_ms = bench_end_to_end(8);
                     double best_ms = cpu_ms;
                     fprintf(stderr, "AutoTune tier 0 (CPU only): %.1f ms\n", cpu_ms);
-                    for (int tier : {1, 2, 3}) {
-                        populate_vulkan_tier(tier, mode, vram_mb);
+                    for (int tier : {1, 2, 3, 4}) {
+                        populate_vulkan_tier(tier, mode, vram_mb, false);
                         if (gpu_offload_count == 0) continue;
                         double ms = bench_end_to_end(8);
                         fprintf(stderr, "AutoTune tier %d (Vulkan, %zu mats, %.0f MiB): %.1f ms\n",
@@ -1636,7 +2297,9 @@ struct Engine {
                             chosen_tier = tier;
                         }
                     }
-                    if (chosen_tier != vk_tier) populate_vulkan_tier(chosen_tier, mode, vram_mb);
+                    if (chosen_tier != vk_tier) {
+                        populate_vulkan_tier(chosen_tier, mode, vram_mb, chosen_tier > 0);
+                    }
                 }
             } catch (const exception& e) {
                 fprintf(stderr, "Vulkan: %s\n", e.what());
@@ -1682,7 +2345,7 @@ struct Engine {
                         fprintf(stderr, GPU_NAME " %.1f us vs CPU %.1f us\n", hw, cpu);
                         if (mode == "auto" && hw >= cpu * 0.95) break;
                     }
-                    projections[name] = move(projection);
+                    projections[name] = std::move(projection);
                 }
                 gpu_offload_count = projections.size();
                 if (!projections.empty()) active_backend = "opencl";
@@ -1719,10 +2382,10 @@ struct Engine {
                     auto& m = get(key);
                     used += size_t(m.rows) * m.cols * 4;
                     if (used > 64ull * 1024 * 1024) break;
-                    auto g = i ? make_unique<nn::Graph>() : move(first);
+                    auto g = i ? make_unique<nn::Graph>() : std::move(first);
                     if (i) g->build(device, m);
                     check(nn::accurate(m.run(x), g->run(x)), "driver validation failed");
-                    graphs[key] = move(g);
+                    graphs[key] = std::move(g);
                 }
             } catch (const exception& e) {
                 fprintf(stderr, "%s: %s\n", label.c_str(), e.what());
@@ -1742,6 +2405,10 @@ struct Engine {
             q2_misses = gpu_rt->expert_cache.misses;
         }
 #endif
+        double kv_cache_mb = 0.0;
+        for (const auto& s : state) {
+            kv_cache_mb += double(s.kv.bytes()) / (1024.0 * 1024.0);
+        }
         ostringstream os;
         os << "{"
            << "\"backend\":\"" << active_backend << "\","
@@ -1751,12 +2418,16 @@ struct Engine {
            << "\"prefill_chunk\":" << prefillChunk << ","
            << "\"gpu_projections\":" << gpu_offload_count << ","
            << "\"gpu_mb\":" << (gpu_offload_bytes / (1024.0 * 1024.0)) << ","
+           << "\"gpu_hc_fused\":" << gpu_hc_fused << ","
            << "\"nnapi_projections\":" << graphs.size() << ","
            << "\"q2_cache_slots\":" << q2_slots << ","
            << "\"q2_cache_hits\":" << q2_hits << ","
            << "\"q2_cache_misses\":" << q2_misses << ","
            << "\"ple_cache_hits\":" << ple_cache.hits << ","
            << "\"ple_cache_misses\":" << ple_cache.misses << ","
+           << "\"kv_cache_mb\":" << kv_cache_mb << ","
+           << "\"snapshot_pos\":" << (snap.valid ? snap.pos : -1) << ","
+           << "\"mem_pressure_events\":" << mem_pressure_events << ","
            << "\"mem_total_mb\":" << sys.mem_total_mb << ","
            << "\"mem_avail_mb\":" << sys.mem_avail_mb << ","
            << "\"rss_mb\":" << sys.rss_mb << ","
@@ -1804,6 +2475,7 @@ DQ_EXPORT void sq_delete(Engine* e) { delete e; }
 
 DQ_EXPORT int sq_add(Engine* e, const char* key, Matrix* m, int ple) {
     return protect([&] {
+        check(e != nullptr && m != nullptr, "null pointer");
         check(m->rows > 0 && m->cols > 0 && m->banks > 0, "invalid dimensions");
         size_t count = size_t(m->rows) * size_t(m->cols) * m->banks;
         if (m->bits) {
@@ -1815,14 +2487,18 @@ DQ_EXPORT int sq_add(Engine* e, const char* key, Matrix* m, int ple) {
             check(count == m->weights.count && m->weights.type != 3, "invalid size");
         }
         if (ple) e->table.push_back(*m);
-        else check(e->tensors.emplace(key, *m).second, S("duplicate: ") + key);
+        else {
+            check(key != nullptr, "null key");
+            check(e->tensors.emplace(key, *m).second, S("duplicate: ") + key);
+        }
         return 0;
     });
 }
 
 DQ_EXPORT int sq_tune(Engine* e, int threads, const char* mode) {
     return protect([&] {
-        e->tune_ex(threads, mode ? mode : "auto", 0, "", false);
+        check(e != nullptr, "null engine");
+        e->tune_ex(threads > 0 ? threads : 0, mode ? mode : "auto", 0, "", false);
         return 0;
     });
 }
@@ -1830,7 +2506,8 @@ DQ_EXPORT int sq_tune(Engine* e, int threads, const char* mode) {
 DQ_EXPORT int sq_tune_ex(Engine* e, int threads, const char* mode, int vram_mb,
                          const char* profile_path, int retune) {
     return protect([&] {
-        e->tune_ex(threads, mode ? mode : "auto", vram_mb > 0 ? size_t(vram_mb) : 0,
+        check(e != nullptr, "null engine");
+        e->tune_ex(threads > 0 ? threads : 0, mode ? mode : "auto", vram_mb > 0 ? size_t(vram_mb) : 0,
                    profile_path ? profile_path : "", retune != 0);
         return 0;
     });
@@ -1838,19 +2515,45 @@ DQ_EXPORT int sq_tune_ex(Engine* e, int threads, const char* mode, int vram_mb,
 
 DQ_EXPORT int sq_reset(Engine* e) {
     return protect([&] {
+        check(e != nullptr, "null engine");
         e->reset();
         return 0;
     });
 }
 
+DQ_EXPORT int sq_snapshot(Engine* e) {
+    return protect([&] {
+        check(e != nullptr, "null engine");
+        return e->save_snapshot();
+    });
+}
+
+DQ_EXPORT int sq_restore(Engine* e) {
+    return protect([&] {
+        check(e != nullptr, "null engine");
+        return e->restore_snapshot();
+    });
+}
+
+DQ_EXPORT int sq_relieve_memory(Engine* e) {
+    return protect([&] {
+        check(e != nullptr, "null engine");
+        return e->relieve_memory();
+    });
+}
+
 DQ_EXPORT int sq_step(Engine* e, int token, const uint64_t* indices, int predict) {
-    return protect([&] { return e->step(token, indices, predict != 0); });
+    return protect([&] {
+        check(e != nullptr, "null engine");
+        return e->step(token, indices, predict != 0);
+    });
 }
 
 DQ_EXPORT int sq_step_ex(Engine* e, int token, const uint64_t* indices, int predict,
                          float temperature, float top_p, int top_k, uint64_t seed) {
     return protect([&] {
-        SampleParams sp{temperature, top_p, top_k, seed};
+        check(e != nullptr, "null engine");
+        SampleParams sp = sanitize_sample(temperature, top_p, top_k, seed);
         if (seed != 0) e->rng_state = seed;
         return e->step_ex(token, indices, predict != 0, sp);
     });
@@ -1859,7 +2562,10 @@ DQ_EXPORT int sq_step_ex(Engine* e, int token, const uint64_t* indices, int pred
 DQ_EXPORT int sq_prefill(Engine* e, const int* tokens, const uint64_t* indices, int count,
                          int predict_last, float temperature, float top_p, int top_k, uint64_t seed) {
     return protect([&] {
-        SampleParams sp{temperature, top_p, top_k, seed};
+        check(e != nullptr, "null engine");
+        check(count >= 0, "negative count");
+        if (count > 0) check(tokens != nullptr, "null tokens");
+        SampleParams sp = sanitize_sample(temperature, top_p, top_k, seed);
         if (seed != 0) e->rng_state = seed;
         return e->prefill_ex(tokens, indices, count, predict_last != 0, sp);
     });
@@ -1867,6 +2573,7 @@ DQ_EXPORT int sq_prefill(Engine* e, const int* tokens, const uint64_t* indices, 
 
 DQ_EXPORT int sq_stats(Engine* e, char* buf, int buf_len) {
     return protect([&] {
+        check(e != nullptr, "null engine");
         S s = e->stats_json();
         if (!buf || buf_len <= 0) return int(s.size());
         size_t n = std::min(s.size(), size_t(buf_len - 1));

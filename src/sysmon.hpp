@@ -112,4 +112,24 @@ inline void advise_dontneed(const void* ptr, size_t len) {
 #endif
 }
 
+// Hint the OS kernel to start async readahead for soon-needed mmap weight pages (e.g. routed Q2 experts).
+inline void advise_willneed(const void* ptr, size_t len) {
+#if defined(__linux__)
+    if (!ptr || len == 0) return;
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return;
+    uintptr_t pmask = uintptr_t(page) - 1;
+    uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    uintptr_t end = addr + len;
+    uintptr_t start_aligned = addr & ~pmask;
+    uintptr_t end_aligned = (end + pmask) & ~pmask;
+    if (end_aligned > start_aligned) {
+        madvise(reinterpret_cast<void*>(start_aligned), end_aligned - start_aligned, MADV_WILLNEED);
+    }
+#else
+    (void)ptr;
+    (void)len;
+#endif
+}
+
 }  // namespace sysmon

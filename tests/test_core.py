@@ -125,6 +125,40 @@ class Core(unittest.TestCase):
             self.assertIn('backend',st)
             self.assertIn('cpu_isa',st)
             self.assertIn('ple_cache_hits',st)
+            self.assertIn('kv_cache_mb',st)
+            self.assertIn('snapshot_pos',st)
+            self.assertIn('mem_pressure_events',st)
+            # Test Engine NaN/Inf guards do not mutate pos
+            pf.reset()
+            self.assertEqual(pf.pos,0)
+            self.assertRaises(ValueError,pf.step,1,temperature=float('nan'))
+            self.assertRaises(ValueError,pf.prefill,[1,2],top_p=float('inf'))
+            self.assertRaises(ValueError,pf.step,1,top_p=0.0)
+            self.assertEqual(pf.pos,0)
+            # Test prefix checkpoint save/restore parity (branch A vs branch B vs fresh engine)
+            pf.reset()
+            pf.prefill([1,2,3,4,5],True)
+            self.assertEqual(pf.pos,5)
+            snap_pos=pf.snapshot()
+            self.assertEqual(snap_pos,5)
+            self.assertEqual(pf.stats()['snapshot_pos'],5)
+            branch_a=[pf.step(t) for t in (6,7,8)]
+            self.assertEqual(pf.pos,8)
+            self.assertEqual(pf.restore(),5)
+            self.assertEqual(pf.pos,5)
+            branch_b=[pf.step(t) for t in (9,10,11)]
+            # Restore a second time to verify snapshot survives restore
+            self.assertEqual(pf.restore(),5)
+            self.assertEqual(branch_a,[pf.step(t) for t in (6,7,8)])
+            # Fresh engine parity for branch B
+            pf.reset()
+            pf.prefill([1,2,3,4,5],True)
+            fresh_b=[pf.step(t) for t in (9,10,11)]
+            self.assertEqual(branch_b,fresh_b)
+            # Test relieve_memory() and mem_pressure_events counter
+            before_ev=pf.stats()['mem_pressure_events']
+            self.assertGreaterEqual(pf.relieve_memory(),0)
+            self.assertGreater(pf.stats()['mem_pressure_events'],before_ev)
             pf.close()
             with (d/'tiny.safetensors').open('r+b') as f:
                 f.truncate(f.seek(0,2)-7)
@@ -183,6 +217,38 @@ class Mock:
     def step(self,token,predict=True):
         return 2 if token==1 else 0
 
+class SnapshotMock:
+    ctx=20
+    stop={0}
+    raw={2:b'ok',3:b'hi'}
+    def __init__(self):
+        self.pos=0
+        self._snap=None
+        self.resets=0
+        self.restores=0
+        self.fail_on_step=None
+    def reset(self):
+        self.pos=0
+        self._snap=None
+        self.resets+=1
+    def encode(self,text):
+        return [1,2,3]
+    def step(self,token,predict=True,**kw):
+        if self.fail_on_step is not None and self.pos==self.fail_on_step:
+            self.fail_on_step=None
+            raise RuntimeError('simulated engine error')
+        self.pos+=1
+        return 2 if token==3 else 0
+    def snapshot(self):
+        self._snap=self.pos
+        return self.pos
+    def restore(self):
+        if self._snap is None:
+            return -1
+        self.pos=self._snap
+        self.restores+=1
+        return self.pos
+
 class API(unittest.TestCase):
     def test_exact_prefix(self):
         cache=Session(Mock())
@@ -199,6 +265,21 @@ class API(unittest.TestCase):
         val=cache.push_many([1,2],True)
         self.assertEqual(cache.ids,[1,2])
         self.assertEqual(cache.prediction,val)
+        # Prefix checkpointing: restore snapshot instead of full reset
+        sm=SnapshotMock()
+        sc=Session(sm)
+        self.assertEqual(sc.begin([1,2,3]),0)
+        sc.push_many([1,2],True)
+        self.assertTrue(sc.snapshot())
+        self.assertEqual(sc.snapshot_ids,[1,2])
+        sc.push_many([3,4],True)
+        resets_before=sm.resets
+        # Diverged request still matches snapshot [1,2] -> restores instead of reset!
+        self.assertEqual(sc.begin([1,2,5]),2)
+        self.assertEqual(sm.resets,resets_before)
+        self.assertEqual(sm.restores,1)
+        self.assertEqual(sc.ids,[1,2])
+        self.assertEqual(sm.pos,2)
 
     def test_config(self):
         self.assertRaises(ValueError,address,'0.0.0.0')
@@ -215,14 +296,16 @@ class API(unittest.TestCase):
             t=threading.Thread(target=server.serve_forever,daemon=True)
             t.start()
             try:
-                def request(stream=False,key='test',model=MODEL,extra=None):
+                def raw_post(body,key='test'):
                     c=http.client.HTTPConnection(*server.server_address,timeout=4)
+                    c.request('POST','/v1/chat/completions',body,{'Authorization':'Bearer '+key})
+                    r=c.getresponse()
+                    return r.status,r.read().decode()
+                def request(stream=False,key='test',model=MODEL,extra=None):
                     msg={'model':model,'messages':[{'role':'user','content':'Hi'}],'stream':stream}
                     if extra:
                         msg.update(extra)
-                    c.request('POST','/v1/chat/completions',json.dumps(msg),{'Authorization':'Bearer '+key})
-                    r=c.getresponse()
-                    return r.status,r.read().decode()
+                    return raw_post(json.dumps(msg),key)
                 self.assertEqual(request(key='wrong')[0],401)
                 self.assertEqual(json.loads(request()[1])['choices'][0]['message']['content'],'ok')
                 # Model alias accepted for OpenCode
@@ -231,12 +314,92 @@ class API(unittest.TestCase):
                 self.assertIn('"content":"ok"',s)
                 self.assertIn('"usage":',s)
                 self.assertTrue(s.endswith('data: [DONE]\n\n'))
+                # Strict request validation (HTTP 400)
+                for bad_json in (
+                    '{"model":"'+MODEL+'","messages":[{"role":"user","content":"Hi"}],"temperature":NaN}',
+                    '{"model":"'+MODEL+'","messages":[{"role":"user","content":"Hi"}],"temperature":Infinity}',
+                    '{"model":"'+MODEL+'","messages":[{"role":"user","content":"Hi"}],"temperature":-0.5}',
+                    '{"model":"'+MODEL+'","messages":[{"role":"user","content":"Hi"}],"top_p":Infinity}',
+                    '{"model":"'+MODEL+'","messages":[{"role":"user","content":"Hi"}],"top_p":NaN}',
+                    '{"model":"'+MODEL+'","messages":[{"role":"user","content":"Hi"}],"top_p":0}',
+                    '{"model":"'+MODEL+'","messages":[{"role":"user","content":"Hi"}],"max_tokens":-5}',
+                    '{"model":"'+MODEL+'","messages":[{"role":"user","content":"Hi"}],"max_tokens":0}',
+                    '{"model":"'+MODEL+'","messages":[{"role":"user","content":"Hi"}],"max_completion_tokens":0}',
+                    '{"model":"'+MODEL+'","messages":"not-a-list"}',
+                    '{"model":"'+MODEL+'","messages":[123]}',
+                    '{"model":"'+MODEL+'","messages":[{"content":"missing-role"}]}',
+                    '{"model":"'+MODEL+'","messages":[{"role":"user","content":"Hi"}],"tools":"bad"}',
+                ):
+                    st,body=raw_post(bad_json)
+                    self.assertEqual(st,400,f'expected 400 for {bad_json}, got {st}: {body}')
+                # Context overflow includes exact prompt/ctx counts
+                old_ctx=server.engine.ctx
+                server.engine.ctx=1
+                try:
+                    st,body=request()
+                    self.assertEqual(st,400)
+                    self.assertIn('1',body)
+                    self.assertIn('context',body.lower())
+                finally:
+                    server.engine.ctx=old_ctx
                 # /health endpoint
                 c=http.client.HTTPConnection(*server.server_address,timeout=4)
                 c.request('GET','/health',headers={'Authorization':'Bearer test'})
                 r=c.getresponse()
                 self.assertEqual(r.status,200)
                 self.assertEqual(json.loads(r.read())['status'],'ok')
+            finally:
+                server.shutdown()
+                t.join()
+
+    def test_disconnect_and_error_recovery(self):
+        sm=SnapshotMock()
+        with ThreadingHTTPServer(('127.0.0.1',0),Handler) as server:
+            server.key='test'
+            server.engine=server.tokenizer=sm
+            server.session=Session(sm)
+            t=threading.Thread(target=server.serve_forever,daemon=True)
+            t.start()
+            try:
+                def post(extra=None):
+                    msg={'model':MODEL,'messages':[{'role':'user','content':'Hi'}]}
+                    if extra:
+                        msg.update(extra)
+                    c=http.client.HTTPConnection(*server.server_address,timeout=4)
+                    c.request('POST','/v1/chat/completions',json.dumps(msg),{'Authorization':'Bearer test'})
+                    r=c.getresponse()
+                    return r.status,r.read().decode()
+                # Simulate mid-stream client disconnect via BrokenPipeError in Handler.event
+                orig_event=Handler.event
+                calls={'n':0}
+                def flaky_event(self,data):
+                    calls['n']+=1
+                    if calls['n']==2:
+                        raise BrokenPipeError('client closed')
+                    return orig_event(self,data)
+                with patch.object(Handler,'event',flaky_event):
+                    try:
+                        post({'stream':True})
+                    except (http.client.HTTPException,OSError):
+                        pass
+                # Session.ids must stay synced with engine.pos after disconnect
+                self.assertEqual(len(server.session.ids),sm.pos)
+                # Next normal request returns exact valid response
+                st,body=post()
+                self.assertEqual(st,200)
+                self.assertEqual(json.loads(body)['choices'][0]['message']['content'],'ok')
+                self.assertEqual(len(server.session.ids),sm.pos)
+                # Simulate mid-request RuntimeError during generation
+                server.session._clear_all()
+                sm.reset()
+                sm.fail_on_step=1
+                st,_=post()
+                self.assertEqual(st,500)
+                self.assertEqual(len(server.session.ids),sm.pos)
+                # Recovery on subsequent request
+                st,body=post()
+                self.assertEqual(st,200)
+                self.assertEqual(json.loads(body)['choices'][0]['message']['content'],'ok')
             finally:
                 server.shutdown()
                 t.join()

@@ -121,7 +121,110 @@ int main() {
         for (int i = 0; i < 1024; ++i) assert(out[i] == i * 3 + 1);
     }
 
-    // 6. Sysmon smoke check
+    // 6. Numerically safe sigmoid / silu / softmax on extreme, NaN, Inf inputs
+    {
+        constexpr float inf = std::numeric_limits<float>::infinity();
+        constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+        assert(sigmoid(0.f) == 0.5f);
+        assert(sigmoid(1000.f) == 1.f);
+        assert(sigmoid(-1000.f) == 0.f);
+        assert(sigmoid(inf) == 1.f);
+        assert(sigmoid(-inf) == 0.f);
+        assert(std::isfinite(sigmoid(nan)));
+        assert(sigmoid(80.f) == 1.f);
+        assert(sigmoid(-80.f) == 0.f);
+
+        assert(silu(0.f) == 0.f);
+        assert(silu(-1000.f) == 0.f);
+        assert(silu(-inf) == 0.f);
+        assert(silu(nan) == 0.f);
+        assert(std::fabs(silu(1000.f) - 1000.f) < 1e-3f);
+        assert(std::isinf(silu(inf)) && silu(inf) > 0.f);
+        float s1 = silu(1.5f);
+        assert(std::fabs(s1 - 1.5f / (1.f + std::exp(-1.5f))) < 1e-6f);
+
+        // fast_sigmoid_f32 accuracy (< 1e-4 across [-80, 80] + extreme/NaN/Inf)
+        {
+            assert(fast_sigmoid_f32(inf) == 1.f);
+            assert(fast_sigmoid_f32(-inf) == 0.f);
+            assert(fast_sigmoid_f32(80.f) == 1.f);
+            assert(fast_sigmoid_f32(-80.f) == 0.f);
+            assert(std::isfinite(fast_sigmoid_f32(nan)));
+            float max_err = 0.f;
+            for (int i = -800; i <= 800; ++i) {
+                float x = float(i) * 0.1f;
+                float err = std::fabs(fast_sigmoid_f32(x) - sigmoid(x));
+                if (err > max_err) max_err = err;
+            }
+            if (max_err >= 1e-4f) {
+                fprintf(stderr, "FAIL: fast_sigmoid_f32 max_err=%.8f\n", max_err);
+                return 1;
+            }
+            // sigmoid_add_mul parity
+            V dst(17, 0.25f), ref_dst(17, 0.25f), gate(17), u(17);
+            for (int i = 0; i < 17; ++i) {
+                gate[i] = (i - 8) * 1.3f;
+                u[i] = std::sin(i * 0.7f);
+                ref_dst[i] += sigmoid(gate[i]) * u[i] * 0.25f;
+            }
+            sigmoid_add_mul(dst.data(), gate.data(), u.data(), 0.25f, 17);
+            for (int i = 0; i < 17; ++i) {
+                assert(std::fabs(dst[i] - ref_dst[i]) < 1e-4f);
+            }
+        }
+
+        // softmax_inplace: all NaN -> uniform
+        {
+            float a[4] = {nan, nan, nan, nan};
+            softmax_inplace(a, 4);
+            for (float v : a) assert(std::isfinite(v) && std::fabs(v - 0.25f) < 1e-6f);
+        }
+        // softmax_inplace: all -Inf -> uniform
+        {
+            float a[3] = {-inf, -inf, -inf};
+            softmax_inplace(a, 3);
+            for (float v : a) assert(std::isfinite(v) && std::fabs(v - (1.f / 3.f)) < 1e-6f);
+        }
+        // softmax_inplace: masked -Inf and NaN mixed with finite
+        {
+            float a[4] = {0.f, -inf, nan, 0.f};
+            softmax_inplace(a, 4);
+            assert(std::fabs(a[0] - 0.5f) < 1e-6f);
+            assert(a[1] == 0.f);
+            assert(a[2] == 0.f);
+            assert(std::fabs(a[3] - 0.5f) < 1e-6f);
+        }
+        // softmax_inplace: huge equal values
+        {
+            float a[3] = {10000.f, 10000.f, 10000.f};
+            softmax_inplace(a, 3);
+            float sum = 0.f;
+            for (float v : a) {
+                assert(std::isfinite(v) && std::fabs(v - (1.f / 3.f)) < 1e-6f);
+                sum += v;
+            }
+            assert(std::fabs(sum - 1.f) < 1e-5f);
+        }
+        // softmax_inplace: huge negative values
+        {
+            float a[3] = {-10000.f, -10000.f, -10000.f};
+            softmax_inplace(a, 3);
+            for (float v : a) assert(std::isfinite(v) && std::fabs(v - (1.f / 3.f)) < 1e-6f);
+        }
+        // softmax_inplace: zero/negative length safety
+        softmax_inplace(nullptr, 0);
+        softmax_inplace(nullptr, -3);
+        // softmax_inplace: +Inf mixed with finite -> finite, sums to 1
+        {
+            float a[3] = {inf, 1.f, 1.f};
+            softmax_inplace(a, 3);
+            float sum = a[0] + a[1] + a[2];
+            for (float v : a) assert(std::isfinite(v) && v >= 0.f);
+            assert(std::fabs(sum - 1.f) < 1e-5f);
+        }
+    }
+
+    // 7. Sysmon smoke check
     auto st = sysmon::read_stats();
     size_t budget = sysmon::compute_gpu_budget_bytes(0);
     assert(budget >= 64ull * 1024 * 1024);

@@ -3,10 +3,17 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
+
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 #if defined(__aarch64__) || defined(__arm__)
 #define DQ_CPU_PAUSE() asm volatile("yield" ::: "memory")
@@ -31,18 +38,57 @@ public:
     ThreadPool(const ThreadPool&) = delete;
     ThreadPool& operator=(const ThreadPool&) = delete;
 
+    static int fast_cores() {
+#if defined(__linux__)
+        int ncores = int(std::thread::hardware_concurrency());
+        if (ncores <= 0) return 1;
+        ncores = std::min(ncores, 64);
+        std::vector<unsigned long long> freqs(size_t(ncores), 0);
+        unsigned long long peak = 0;
+        for (int cpu = 0; cpu < ncores; ++cpu) {
+            char path[128];
+            std::snprintf(path, sizeof(path),
+                          "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+            FILE* f = std::fopen(path, "r");
+            if (f) {
+                (void)std::fscanf(f, "%llu", &freqs[size_t(cpu)]);
+                std::fclose(f);
+            }
+            if (freqs[size_t(cpu)] > peak) peak = freqs[size_t(cpu)];
+        }
+        if (peak == 0) return ncores;
+        int count = 0;
+        for (unsigned long long fr : freqs) {
+            // Count prime + performance cores (>= 85% of peak frequency); skips little cores.
+            if (fr * 100ull >= peak * 85ull) ++count;
+        }
+        return count > 0 ? count : ncores;
+#else
+        int ncores = int(std::thread::hardware_concurrency());
+        return ncores > 0 ? ncores : 1;
+#endif
+    }
+
     int threads() const { return active_threads_; }
+
+    void pin_caller() const {
+#if defined(__linux__)
+        if (!ordered_cores_.empty()) pin_this_thread(ordered_cores_[0]);
+#endif
+    }
 
     void set_threads(int n) {
         n = std::clamp(n, 1, 16);
         if (n == active_threads_) return;
         stop();
         active_threads_ = n;
+        ordered_cores_ = sorted_cpu_cores_by_freq();
+        pin_caller();
         if (n <= 1) return;
         stop_flag_ = false;
         workers_.reserve(size_t(n - 1));
         for (int i = 1; i < n; ++i) {
-            workers_.emplace_back([this] { worker_loop(); });
+            workers_.emplace_back([this, i] { worker_loop(i); });
         }
     }
 
@@ -132,7 +178,59 @@ private:
         }
     }
 
-    void worker_loop() {
+    static std::vector<int> sorted_cpu_cores_by_freq() {
+        std::vector<int> out;
+#if defined(__linux__)
+        const char* no_pin = std::getenv("DEARQWEN_NO_PIN");
+        if (no_pin && no_pin[0] == '1') return out;
+        int ncores = int(std::thread::hardware_concurrency());
+        if (ncores <= 0) return out;
+        ncores = std::min(ncores, 64);
+        std::vector<std::pair<unsigned long long, int>> scored;
+        scored.reserve(size_t(ncores));
+        for (int cpu = 0; cpu < ncores; ++cpu) {
+            char path[128];
+            std::snprintf(path, sizeof(path),
+                          "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+            unsigned long long freq = 0;
+            FILE* f = std::fopen(path, "r");
+            if (f) {
+                (void)std::fscanf(f, "%llu", &freq);
+                std::fclose(f);
+            }
+            scored.emplace_back(freq, cpu);
+        }
+        std::sort(scored.begin(), scored.end(),
+                  [](const auto& a, const auto& b) {
+                      if (a.first != b.first) return a.first > b.first;
+                      return a.second > b.second;
+                  });
+        out.reserve(scored.size());
+        for (const auto& p : scored) out.push_back(p.second);
+#endif
+        return out;
+    }
+
+    static void pin_this_thread(int core) {
+#if defined(__linux__)
+        if (core < 0 || core >= CPU_SETSIZE) return;
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(core, &set);
+        (void)sched_setaffinity(0, sizeof(cpu_set_t), &set);
+#else
+        (void)core;
+#endif
+    }
+
+    void worker_loop(int slot) {
+#if defined(__linux__)
+        if (slot >= 0 && size_t(slot) < ordered_cores_.size()) {
+            pin_this_thread(ordered_cores_[size_t(slot)]);
+        }
+#else
+        (void)slot;
+#endif
         uint64_t seen = 0;
         for (;;) {
             Task* task = nullptr;
@@ -171,6 +269,7 @@ private:
     }
 
     int active_threads_ = 1;
+    std::vector<int> ordered_cores_;
     std::vector<std::thread> workers_;
     std::mutex dispatch_mu_;
     std::mutex mu_;

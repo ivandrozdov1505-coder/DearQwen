@@ -1,6 +1,6 @@
 CXXFLAGS ?= -O3 -std=c++20 -Wall -Wextra -pthread -fPIC -ffp-contract=fast
 EXTRA_OBJS =
-CORE_HEADERS = src/dearqwen.cpp src/nnapi.hpp src/math.hpp src/opencl.hpp src/cpu_features.hpp src/threadpool.hpp src/sysmon.hpp
+CORE_HEADERS = src/dearqwen.cpp src/nnapi.hpp src/math.hpp src/opencl.hpp src/cpu_features.hpp src/threadpool.hpp src/sysmon.hpp src/attention_opt.hpp
 SHADERS = src/shaders/q8_matvec.comp src/shaders/q2_matvec.comp src/shaders/q8_gemm.comp src/shaders/q2_gemm.comp src/shaders/fused_ops.comp
 
 ifeq ($(shell uname -m),aarch64)
@@ -10,7 +10,7 @@ ifeq ($(I8MM_OK),1)
 CXXFLAGS += -DDEARQWEN_HAVE_I8MM
 EXTRA_OBJS += src/cpu_i8mm.o
 src/cpu_i8mm.o: src/cpu_i8mm.cpp
-	$(CXX) -O3 -std=c++20 -fPIC -march=armv8.2-a+dotprod+fp16+i8mm -c $< -o $@
+	$(CXX) -O3 -std=c++20 -fPIC -ffp-contract=fast -march=armv8.2-a+dotprod+fp16+i8mm -c $< -o $@
 endif
 endif
 
