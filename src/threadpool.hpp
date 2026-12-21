@@ -29,10 +29,11 @@
 #endif
 
 // Lightweight persistent C++20 thread pool with zero heap allocation per dispatch.
-// Supports dynamic thread count changes (1..16) and atomic chunked work stealing.
+// Supports dynamic thread count changes (1..16), atomic chunked work stealing,
+// and adaptive spin-wait before sleeping on condition variables.
 class ThreadPool {
 public:
-    explicit ThreadPool(int threads = 1) { set_threads(threads); }
+    explicit ThreadPool(int threads = 1) : spin_iters_(load_spin_iters()) { set_threads(threads); }
     ~ThreadPool() { stop(); }
 
     ThreadPool(const ThreadPool&) = delete;
@@ -85,10 +86,14 @@ public:
         ordered_cores_ = sorted_cpu_cores_by_freq();
         pin_caller();
         if (n <= 1) return;
-        stop_flag_ = false;
+        stop_flag_.store(false, std::memory_order_relaxed);
+        sleeping_workers_.store(0, std::memory_order_relaxed);
+        caller_sleeping_.store(false, std::memory_order_relaxed);
+        const uint64_t start_epoch = epoch_.load(std::memory_order_relaxed);
+        wake_state_.store(start_epoch << 16, std::memory_order_relaxed);
         workers_.reserve(size_t(n - 1));
         for (int i = 1; i < n; ++i) {
-            workers_.emplace_back([this, i] { worker_loop(i); });
+            workers_.emplace_back([this, i, start_epoch] { worker_loop(i, start_epoch); });
         }
     }
 
@@ -117,16 +122,20 @@ public:
         };
         int participating = std::min(active_threads_, num_chunks);
         int spawn_workers = participating - 1;
-        current_task_ = &task;
-        next_chunk_.store(0, std::memory_order_relaxed);
-        remaining_.store(spawn_workers, std::memory_order_release);
+        const uint64_t next_epoch = epoch_.load(std::memory_order_relaxed) + 1;
         first_err_ = nullptr;
-        {
+        current_task_.store(&task, std::memory_order_relaxed);
+        next_chunk_.store(0, std::memory_order_relaxed);
+        remaining_.store(spawn_workers, std::memory_order_relaxed);
+        // Pack (epoch << 16) | count atomically so workers can never skip or double-claim an epoch.
+        // Release publishes current_task_, next_chunk_, and remaining_ to workers acquiring wake_state_.
+        wake_state_.store((next_epoch << 16) | uint64_t(spawn_workers), std::memory_order_release);
+        // seq_cst Dekker pair with worker's sleeping_workers_.fetch_add(seq_cst) -> epoch_.load(seq_cst).
+        epoch_.store(next_epoch, std::memory_order_seq_cst);
+        if (sleeping_workers_.load(std::memory_order_seq_cst) > 0) {
             std::lock_guard<std::mutex> lk(mu_);
-            wake_limit_ = spawn_workers;
-            ++epoch_;
+            cv_.notify_all();
         }
-        cv_.notify_all();
 
         run_chunks(task);
 
@@ -141,12 +150,15 @@ public:
                 ++spins;
             } else {
                 std::unique_lock<std::mutex> lk(done_mu_);
+                // seq_cst Dekker pair with worker's remaining_.fetch_sub(seq_cst) -> caller_sleeping_.load(seq_cst).
+                caller_sleeping_.store(true, std::memory_order_seq_cst);
                 done_cv_.wait(lk, [this] {
-                    return remaining_.load(std::memory_order_acquire) == 0;
+                    return remaining_.load(std::memory_order_seq_cst) == 0;
                 });
+                caller_sleeping_.store(false, std::memory_order_relaxed);
             }
         }
-        current_task_ = nullptr;
+        current_task_.store(nullptr, std::memory_order_relaxed);
         if (first_err_) {
             std::exception_ptr ep = first_err_;
             first_err_ = nullptr;
@@ -162,6 +174,50 @@ private:
         void* ctx = nullptr;
         void (*invoke)(void*, int, int) = nullptr;
     };
+
+    static int load_spin_iters() {
+#if defined(_MSC_VER)
+        char* buf = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&buf, &len, "DEARQWEN_SPIN_ITERS") != 0 || !buf || len == 0) {
+            std::free(buf);
+            return 6000;
+        }
+        char* end = nullptr;
+        long v = std::strtol(buf, &end, 10);
+        bool bad = (end == buf);
+        std::free(buf);
+        if (bad) return 6000;
+#else
+        const char* env = std::getenv("DEARQWEN_SPIN_ITERS");
+        if (!env || env[0] == '\0') return 6000;
+        char* end = nullptr;
+        long v = std::strtol(env, &end, 10);
+        if (end == env) return 6000;
+#endif
+        if (v <= 0) return 0;
+        if (v > 1000000L) return 1000000;
+        return int(v);
+    }
+
+    bool try_claim_slot(uint64_t& last_epoch, uint64_t& observed_epoch) {
+        uint64_t s = wake_state_.load(std::memory_order_acquire);
+        for (;;) {
+            const uint64_t ep = s >> 16;
+            const uint64_t cnt = s & 0xFFFFu;
+            if (ep == last_epoch || cnt == 0) {
+                observed_epoch = ep;
+                return false;
+            }
+            if (wake_state_.compare_exchange_weak(
+                    s, (ep << 16) | (cnt - 1),
+                    std::memory_order_acquire, std::memory_order_relaxed)) {
+                last_epoch = ep;
+                observed_epoch = ep;
+                return true;
+            }
+        }
+    }
 
     void run_chunks(const Task& task) {
         for (;;) {
@@ -223,7 +279,7 @@ private:
 #endif
     }
 
-    void worker_loop(int slot) {
+    void worker_loop(int slot, uint64_t seen) {
 #if defined(__linux__)
         if (slot >= 0 && size_t(slot) < ordered_cores_.size()) {
             pin_this_thread(ordered_cores_[size_t(slot)]);
@@ -231,44 +287,71 @@ private:
 #else
         (void)slot;
 #endif
-        uint64_t seen = 0;
+        const int max_spins = spin_iters_;
         for (;;) {
-            Task* task = nullptr;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [this, seen] { return stop_flag_ || epoch_ != seen; });
-                if (stop_flag_) return;
-                seen = epoch_;
-                if (wake_limit_ <= 0) continue;
-                --wake_limit_;
-                task = current_task_;
-            }
-            if (task) {
-                run_chunks(*task);
-                if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    std::lock_guard<std::mutex> lk(done_mu_);
-                    done_cv_.notify_one();
+            // Adaptive spin-poll epoch_ before paying mutex + futex sleep cost.
+            bool woke = false;
+            for (int s = 0; s < max_spins; ++s) {
+                if (stop_flag_.load(std::memory_order_acquire)) return;
+                if (epoch_.load(std::memory_order_acquire) != seen) {
+                    woke = true;
+                    break;
                 }
+                DQ_CPU_PAUSE();
+            }
+            if (!woke) {
+                if (stop_flag_.load(std::memory_order_acquire)) return;
+                if (epoch_.load(std::memory_order_acquire) == seen) {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
+                    cv_.wait(lk, [this, seen] {
+                        return stop_flag_.load(std::memory_order_acquire) ||
+                               epoch_.load(std::memory_order_seq_cst) != seen;
+                    });
+                    sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
+                }
+            }
+            if (stop_flag_.load(std::memory_order_acquire)) return;
+            uint64_t observed = seen;
+            if (try_claim_slot(seen, observed)) {
+                Task* task = current_task_.load(std::memory_order_relaxed);
+                if (task) {
+                    run_chunks(*task);
+                    if (remaining_.fetch_sub(1, std::memory_order_seq_cst) == 1) {
+                        if (caller_sleeping_.load(std::memory_order_seq_cst)) {
+                            std::lock_guard<std::mutex> lk(done_mu_);
+                            done_cv_.notify_one();
+                        }
+                    }
+                }
+                // Do NOT reload epoch_ here: `seen` is already the exact epoch we claimed.
+            } else if (observed > seen) {
+                // Only advance to the exact epoch observed with count==0 in wake_state_.
+                seen = observed;
             }
         }
     }
 
     void stop() {
         if (workers_.empty()) return;
+        stop_flag_.store(true, std::memory_order_release);
+        epoch_.fetch_add(1, std::memory_order_seq_cst);
         {
             std::lock_guard<std::mutex> lk(mu_);
-            stop_flag_ = true;
-            ++epoch_;
+            cv_.notify_all();
         }
-        cv_.notify_all();
         for (auto& t : workers_) {
             if (t.joinable()) t.join();
         }
         workers_.clear();
-        stop_flag_ = false;
+        stop_flag_.store(false, std::memory_order_relaxed);
+        sleeping_workers_.store(0, std::memory_order_relaxed);
+        caller_sleeping_.store(false, std::memory_order_relaxed);
+        wake_state_.store(epoch_.load(std::memory_order_relaxed) << 16, std::memory_order_relaxed);
     }
 
     int active_threads_ = 1;
+    int spin_iters_ = 6000;
     std::vector<int> ordered_cores_;
     std::vector<std::thread> workers_;
     std::mutex dispatch_mu_;
@@ -278,10 +361,12 @@ private:
     std::condition_variable done_cv_;
     std::mutex err_mu_;
     std::exception_ptr first_err_;
-    uint64_t epoch_ = 0;
-    int wake_limit_ = 0;
-    bool stop_flag_ = false;
-    Task* current_task_ = nullptr;
+    std::atomic<uint64_t> epoch_{0};
+    std::atomic<uint64_t> wake_state_{0};
+    std::atomic<int> sleeping_workers_{0};
+    std::atomic<bool> stop_flag_{false};
+    std::atomic<bool> caller_sleeping_{false};
+    std::atomic<Task*> current_task_{nullptr};
     std::atomic<int> next_chunk_{0};
     std::atomic<int> remaining_{0};
 };

@@ -1,8 +1,11 @@
 #include "../src/math.hpp"
 #include "../src/sysmon.hpp"
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <thread>
 #include <vector>
 
 static double rms_rel(const V& ref, const V& got) {
@@ -96,6 +99,24 @@ int main() {
                 fprintf(stderr, "FAIL: bits=%d bank=%d SDOT rms_rel=%.6f\n", bits, bank, err);
                 return 1;
             }
+            // 3b. run_sdot_range split parity vs run_sdot_prequant_into (non-multiple-of-4 splits)
+            {
+                V ref_pq(rows, -999.f), split_out(rows, -999.f);
+                m.run_sdot_prequant_into(qv, ref_pq.data(), bank, &pool);
+                m.run_sdot_range(qv, split_out.data(), bank, 0, 3);
+                m.run_sdot_range(qv, split_out.data(), bank, 3, 131);
+                m.run_sdot_range(qv, split_out.data(), bank, 5, 5); // empty range no-op
+                for (int r = 0; r < rows; ++r) {
+                    assert(std::fabs(split_out[r] - ref_pq[r]) < 1e-4f);
+                }
+                V split3(rows, -999.f);
+                m.run_sdot_range(qv, split3.data(), bank, 0, 1);
+                m.run_sdot_range(qv, split3.data(), bank, 1, 65);
+                m.run_sdot_range(qv, split3.data(), bank, 65, rows);
+                for (int r = 0; r < rows; ++r) {
+                    assert(std::fabs(split3[r] - ref_pq[r]) < 1e-4f);
+                }
+            }
             // 4. Batched GEMM vs single-token exact matvec
             for (int batch : {1, 3, 4, 7, 16}) {
                 V X(size_t(batch) * cols), Y(size_t(batch) * rows);
@@ -111,7 +132,7 @@ int main() {
         }
     }
 
-    // 5. ThreadPool parallel_for across thread counts
+    // 5. ThreadPool parallel_for across thread counts + adaptive spin-wait stress
     for (int th : {1, 2, 4, 6}) {
         pool.set_threads(th);
         std::vector<int> out(1024, 0);
@@ -119,6 +140,46 @@ int main() {
             for (int i = b; i < e; ++i) out[i] = i * 3 + 1;
         }, 17);
         for (int i = 0; i < 1024; ++i) assert(out[i] == i * 3 + 1);
+
+        // 200 rapid dispatches -> 10ms idle gap (forces workers to sleep) -> 200 more dispatches.
+        for (int phase = 0; phase < 2; ++phase) {
+            if (phase == 1) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            for (int iter = 0; iter < 200; ++iter) {
+                const int n = (iter % 11 == 0) ? 34 : 257; // exercises wake_limit_ < workers_.size() too
+                const int grain = (iter % 11 == 0) ? 17 : 13;
+                std::vector<int> buf(n, -1);
+                std::atomic<int64_t> sum{0};
+                pool.parallel_for(n, [&](int b, int e) {
+                    int64_t local = 0;
+                    for (int i = b; i < e; ++i) {
+                        int val = i + iter * 7 + phase * 1000;
+                        buf[i] = val;
+                        local += val;
+                    }
+                    sum.fetch_add(local, std::memory_order_relaxed);
+                }, grain);
+                int64_t expected_sum = 0;
+                for (int i = 0; i < n; ++i) {
+                    int exp = i + iter * 7 + phase * 1000;
+                    assert(buf[i] == exp);
+                    expected_sum += exp;
+                }
+                assert(sum.load() == expected_sum);
+            }
+        }
+    }
+
+    // 5b. Tight back-to-back 2-thread 2000-dispatch stress (catches epoch-skip / double-claim races)
+    for (int th : {2, 4, 6}) {
+        pool.set_threads(th);
+        for (int iter = 0; iter < 2000; ++iter) {
+            int n = (iter % 5 == 0) ? 2 : 8;
+            std::atomic<int> done{0};
+            pool.parallel_for(n, [&](int b, int e) {
+                done.fetch_add(e - b, std::memory_order_relaxed);
+            }, 1);
+            assert(done.load(std::memory_order_relaxed) == n);
+        }
     }
 
     // 6. Numerically safe sigmoid / silu / softmax on extreme, NaN, Inf inputs
@@ -170,6 +231,88 @@ int main() {
             sigmoid_add_mul(dst.data(), gate.data(), u.data(), 0.25f, 17);
             for (int i = 0; i < 17; ++i) {
                 assert(std::fabs(dst[i] - ref_dst[i]) < 1e-4f);
+            }
+
+            // fast_silu_inplace, fast_silu_mul_inplace, fast_sigmoid_mul_inplace, axpy_f32
+            // Accuracy < 1e-4 across [-80, 80]
+            {
+                constexpr int M = 1601;
+                V s_in(M), s_mul_g(M), s_mul_u(M), sig_out(M), sig_z(M), ax_dst(M), ax_src(M);
+                V ax_ref(M);
+                for (int i = 0; i < M; ++i) {
+                    float x = float(i - 800) * 0.1f;
+                    s_in[i] = x;
+                    s_mul_g[i] = x;
+                    s_mul_u[i] = std::cos(i * 0.13f);
+                    sig_out[i] = std::sin(i * 0.17f);
+                    sig_z[i] = x;
+                    ax_dst[i] = std::sin(i * 0.05f);
+                    ax_src[i] = std::cos(i * 0.09f);
+                    ax_ref[i] = ax_dst[i] + (-1.75f) * ax_src[i];
+                }
+                fast_silu_inplace(s_in.data(), M);
+                fast_silu_mul_inplace(s_mul_g.data(), s_mul_u.data(), M);
+                fast_sigmoid_mul_inplace(sig_out.data(), sig_z.data(), M);
+                axpy_f32(ax_dst.data(), -1.75f, ax_src.data(), M);
+                for (int i = 0; i < M; ++i) {
+                    float x = float(i - 800) * 0.1f;
+                    float ref_silu = silu(x);
+                    assert(std::fabs(s_in[i] - ref_silu) < 1e-4f);
+                    assert(std::fabs(s_mul_g[i] - ref_silu * s_mul_u[i]) < 1e-4f);
+                    float ref_sig_mul = std::sin(i * 0.17f) * sigmoid(x);
+                    assert(std::fabs(sig_out[i] - ref_sig_mul) < 1e-4f);
+                    assert(std::fabs(ax_dst[i] - ax_ref[i]) < 1e-5f);
+                }
+                // Note: check relative tolerance at x=80 where |x|=80
+                // Edge values: NaN, +Inf, -Inf, -80, 80, 0
+                float edge_vals[] = {nan, inf, -inf, -80.f, 80.f, 0.f, 1.5f, -1.5f};
+                for (int len : {1, 3, 4, 7, 15, 64}) {
+                    V a(len), b(len), c(len), d(len), e(len), f(len);
+                    for (int i = 0; i < len; ++i) {
+                        float ev = edge_vals[i % 8];
+                        a[i] = ev;
+                        b[i] = ev;
+                        c[i] = 2.5f;
+                        d[i] = 3.0f;
+                        e[i] = ev;
+                        f[i] = float(i) * 0.25f;
+                    }
+                    V f_ref = f;
+                    fast_silu_inplace(a.data(), len);
+                    fast_silu_mul_inplace(b.data(), c.data(), len);
+                    fast_sigmoid_mul_inplace(d.data(), e.data(), len);
+                    axpy_f32(f.data(), 2.0f, c.data(), len);
+                    for (int i = 0; i < len; ++i) {
+                        float ev = edge_vals[i % 8];
+                        if (std::isnan(ev)) {
+                            assert(a[i] == 0.f);
+                            assert(b[i] == 0.f);
+                            assert(std::fabs(d[i] - 3.0f * 0.5f) < 1e-6f);
+                        } else if (ev == inf) {
+                            assert(std::isinf(a[i]) && a[i] > 0.f);
+                            assert(std::isinf(b[i]) && b[i] > 0.f);
+                            assert(std::fabs(d[i] - 3.0f) < 1e-6f);
+                        } else if (ev == -inf || ev <= -80.f) {
+                            assert(a[i] == 0.f);
+                            assert(b[i] == 0.f);
+                            assert(d[i] == 0.f);
+                        } else if (ev >= 80.f) {
+                            assert(a[i] == ev);
+                            assert(b[i] == ev * 2.5f);
+                            assert(std::fabs(d[i] - 3.0f) < 1e-6f);
+                        } else {
+                            assert(std::fabs(a[i] - silu(ev)) < 1e-4f);
+                            assert(std::fabs(b[i] - silu(ev) * 2.5f) < 1e-4f);
+                            assert(std::fabs(d[i] - 3.0f * sigmoid(ev)) < 1e-4f);
+                        }
+                        assert(std::fabs(f[i] - (f_ref[i] + 5.0f)) < 1e-6f);
+                    }
+                }
+                // Zero-length safety
+                fast_silu_inplace(nullptr, 0);
+                fast_silu_mul_inplace(nullptr, nullptr, 0);
+                fast_sigmoid_mul_inplace(nullptr, nullptr, 0);
+                axpy_f32(nullptr, 1.f, nullptr, 0);
             }
         }
 

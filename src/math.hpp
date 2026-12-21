@@ -140,8 +140,8 @@ inline float fast_sigmoid_f32(float x) {
     return 1.f / (1.f + p * pow2k);
 }
 
-inline void sigmoid_add_mul(float* dst, const float* gate, const float* u, float scale, int n) {
 #if defined(__aarch64__)
+inline float32x4_t fast_sigmoid_f32x4(float32x4_t x) {
     const float32x4_t v_lo = vdupq_n_f32(-80.f);
     const float32x4_t v_hi = vdupq_n_f32(80.f);
     const float32x4_t v_zero = vdupq_n_f32(0.f);
@@ -152,28 +152,41 @@ inline void sigmoid_add_mul(float* dst, const float* gate, const float* u, float
     const float32x4_t v_c3 = vdupq_n_f32(0.16666667f);
     const float32x4_t v_c4 = vdupq_n_f32(0.041666668f);
     const float32x4_t v_c5 = vdupq_n_f32(0.008333334f);
-    const float32x4_t v_scale = vdupq_n_f32(scale);
     const int32x4_t v_bias = vdupq_n_s32(127);
+    uint32x4_t is_valid = vceqq_f32(x, x);
+    float32x4_t xc = vminq_f32(vmaxq_f32(x, v_lo), v_hi);
+    float32x4_t t = vmulq_f32(vnegq_f32(xc), v_log2e);
+    int32x4_t ki = vcvtnq_s32_f32(t);
+    float32x4_t kf = vcvtq_f32_s32(ki);
+    float32x4_t u_r = vmulq_f32(vsubq_f32(t, kf), v_ln2);
+    float32x4_t p = vfmaq_f32(v_c4, u_r, v_c5);
+    p = vfmaq_f32(v_c3, u_r, p);
+    p = vfmaq_f32(v_half, u_r, p);
+    p = vfmaq_f32(v_one, u_r, p);
+    p = vfmaq_f32(v_one, u_r, p);
+    float32x4_t pow2k = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(ki, v_bias), 23));
+    float32x4_t denom = vaddq_f32(v_one, vmulq_f32(p, pow2k));
+    float32x4_t sig = vdivq_f32(v_one, denom);
+    sig = vbslq_f32(vcgeq_f32(x, v_hi), v_one, sig);
+    sig = vbslq_f32(vcleq_f32(x, v_lo), v_zero, sig);
+    sig = vbslq_f32(is_valid, sig, v_half);
+    return sig;
+}
+#endif
+
+inline float fast_silu_f32(float x) {
+    if (std::isnan(x)) return 0.f;
+    if (x <= -80.f) return 0.f;
+    if (x >= 80.f) return x;
+    return x * fast_sigmoid_f32(x);
+}
+
+inline void sigmoid_add_mul(float* dst, const float* gate, const float* u, float scale, int n) {
+#if defined(__aarch64__)
+    const float32x4_t v_scale = vdupq_n_f32(scale);
     int j = 0;
     for (; j + 4 <= n; j += 4) {
-        float32x4_t x = vld1q_f32(gate + j);
-        uint32x4_t is_valid = vceqq_f32(x, x);
-        float32x4_t xc = vminq_f32(vmaxq_f32(x, v_lo), v_hi);
-        float32x4_t t = vmulq_f32(vnegq_f32(xc), v_log2e);
-        int32x4_t ki = vcvtnq_s32_f32(t);
-        float32x4_t kf = vcvtq_f32_s32(ki);
-        float32x4_t u_r = vmulq_f32(vsubq_f32(t, kf), v_ln2);
-        float32x4_t p = vfmaq_f32(v_c4, u_r, v_c5);
-        p = vfmaq_f32(v_c3, u_r, p);
-        p = vfmaq_f32(v_half, u_r, p);
-        p = vfmaq_f32(v_one, u_r, p);
-        p = vfmaq_f32(v_one, u_r, p);
-        float32x4_t pow2k = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(ki, v_bias), 23));
-        float32x4_t denom = vaddq_f32(v_one, vmulq_f32(p, pow2k));
-        float32x4_t sig = vdivq_f32(v_one, denom);
-        sig = vbslq_f32(vcgeq_f32(x, v_hi), v_one, sig);
-        sig = vbslq_f32(vcleq_f32(x, v_lo), v_zero, sig);
-        sig = vbslq_f32(is_valid, sig, v_half);
+        float32x4_t sig = fast_sigmoid_f32x4(vld1q_f32(gate + j));
         float32x4_t uv = vmulq_f32(vld1q_f32(u + j), v_scale);
         vst1q_f32(dst + j, vfmaq_f32(vld1q_f32(dst + j), sig, uv));
     }
@@ -184,6 +197,75 @@ inline void sigmoid_add_mul(float* dst, const float* gate, const float* u, float
     for (int j = 0; j < n; ++j) {
         dst[j] += fast_sigmoid_f32(gate[j]) * u[j] * scale;
     }
+#endif
+}
+
+inline void fast_silu_inplace(float* x, int n) {
+#if defined(__aarch64__)
+    const float32x4_t v_lo = vdupq_n_f32(-80.f);
+    const float32x4_t v_hi = vdupq_n_f32(80.f);
+    const float32x4_t v_zero = vdupq_n_f32(0.f);
+    int j = 0;
+    for (; j + 4 <= n; j += 4) {
+        float32x4_t xv = vld1q_f32(x + j);
+        float32x4_t r = vmulq_f32(xv, fast_sigmoid_f32x4(xv));
+        r = vbslq_f32(vcgeq_f32(xv, v_hi), xv, r);
+        r = vbslq_f32(vcleq_f32(xv, v_lo), v_zero, r);
+        r = vbslq_f32(vceqq_f32(xv, xv), r, v_zero);
+        vst1q_f32(x + j, r);
+    }
+    for (; j < n; ++j) x[j] = fast_silu_f32(x[j]);
+#else
+    for (int j = 0; j < n; ++j) x[j] = fast_silu_f32(x[j]);
+#endif
+}
+
+inline void fast_silu_mul_inplace(float* g, const float* u, int n) {
+#if defined(__aarch64__)
+    const float32x4_t v_lo = vdupq_n_f32(-80.f);
+    const float32x4_t v_hi = vdupq_n_f32(80.f);
+    const float32x4_t v_zero = vdupq_n_f32(0.f);
+    int j = 0;
+    for (; j + 4 <= n; j += 4) {
+        float32x4_t gv = vld1q_f32(g + j);
+        float32x4_t r = vmulq_f32(gv, fast_sigmoid_f32x4(gv));
+        r = vbslq_f32(vcgeq_f32(gv, v_hi), gv, r);
+        r = vbslq_f32(vcleq_f32(gv, v_lo), v_zero, r);
+        r = vbslq_f32(vceqq_f32(gv, gv), r, v_zero);
+        vst1q_f32(g + j, vmulq_f32(r, vld1q_f32(u + j)));
+    }
+    for (; j < n; ++j) g[j] = fast_silu_f32(g[j]) * u[j];
+#else
+    for (int j = 0; j < n; ++j) g[j] = fast_silu_f32(g[j]) * u[j];
+#endif
+}
+
+inline void fast_sigmoid_mul_inplace(float* out, const float* z, int n) {
+#if defined(__aarch64__)
+    int j = 0;
+    for (; j + 4 <= n; j += 4) {
+        float32x4_t sig = fast_sigmoid_f32x4(vld1q_f32(z + j));
+        vst1q_f32(out + j, vmulq_f32(vld1q_f32(out + j), sig));
+    }
+    for (; j < n; ++j) out[j] *= fast_sigmoid_f32(z[j]);
+#else
+    for (int j = 0; j < n; ++j) out[j] *= fast_sigmoid_f32(z[j]);
+#endif
+}
+
+inline void axpy_f32(float* dst, float alpha, const float* src, int n) {
+#if defined(__aarch64__)
+    int j = 0;
+    for (; j + 8 <= n; j += 8) {
+        vst1q_f32(dst + j, vfmaq_n_f32(vld1q_f32(dst + j), vld1q_f32(src + j), alpha));
+        vst1q_f32(dst + j + 4, vfmaq_n_f32(vld1q_f32(dst + j + 4), vld1q_f32(src + j + 4), alpha));
+    }
+    for (; j + 4 <= n; j += 4) {
+        vst1q_f32(dst + j, vfmaq_n_f32(vld1q_f32(dst + j), vld1q_f32(src + j), alpha));
+    }
+    for (; j < n; ++j) dst[j] += alpha * src[j];
+#else
+    for (int j = 0; j < n; ++j) dst[j] += alpha * src[j];
 #endif
 }
 inline float silu(float x) {
@@ -360,6 +442,29 @@ inline void quantize_input(const float* x, int cols, QuantizedVec& qv, bool need
             if (need_q2) std::memset(qq, 0, 64);
             continue;
         }
+#if defined(__aarch64__)
+        const float32x4_t vinv = vdupq_n_f32(inv);
+        const int8x16_t vlo = vdupq_n_s8(-127);
+        const int8x16_t vhi = vdupq_n_s8(127);
+        for (int j = 0; j < 64; j += 16) {
+            int32x4_t i0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xg + j + 0), vinv));
+            int32x4_t i1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xg + j + 4), vinv));
+            int32x4_t i2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xg + j + 8), vinv));
+            int32x4_t i3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xg + j + 12), vinv));
+            int16x8_t h0 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+            int16x8_t h1 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
+            int8x16_t b = vcombine_s8(vqmovn_s16(h0), vqmovn_s16(h1));
+            b = vminq_s8(vmaxq_s8(b, vlo), vhi);
+            vst1q_s8(ql + j, b);
+        }
+        if (need_q2) {
+            int8x16x4_t d = vld4q_s8(ql);
+            vst1q_s8(qq + 0, d.val[0]);
+            vst1q_s8(qq + 16, d.val[1]);
+            vst1q_s8(qq + 32, d.val[2]);
+            vst1q_s8(qq + 48, d.val[3]);
+        }
+#else
         for (int j = 0; j < 64; ++j) {
             int q = int(std::lrintf(xg[j] * inv));
             if (q > 127) q = 127;
@@ -368,6 +473,7 @@ inline void quantize_input(const float* x, int cols, QuantizedVec& qv, bool need
             ql[j] = qb;
             if (need_q2) qq[(j & 3) * 16 + (j >> 2)] = qb;
         }
+#endif
     }
 }
 
@@ -577,6 +683,7 @@ struct Matrix {
 
     // 4-row simultaneous SDOT kernel (reuses loaded xq vectors across 4 rows!).
     void product_sdot_4rows(size_t r0, const QuantizedVec& qv, float out[4]) const {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
         const int groups = cols / 64;
         const size_t row_bytes = size_t(cols) * size_t(bits) / 8;
         const uint8_t* wp[4] = {
@@ -591,16 +698,19 @@ struct Matrix {
             (r0 + 2) * size_t(groups),
             (r0 + 3) * size_t(groups),
         };
-        float acc[4] = {0.f, 0.f, 0.f, 0.f};
-#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
         const bool bf16_sb = (scale.type == 0 && bias.type == 0);
-        auto read_bf16 = [](const uint8_t* ptr, size_t idx) -> float {
-            uint16_t u;
-            std::memcpy(&u, ptr + 2 * idx, 2);
-            return bf16_to_f32(u);
+        auto load_4_bf16 = [](const uint8_t* ptr, size_t g0, size_t g1, size_t g2, size_t g3) -> float32x4_t {
+            uint16_t u[4];
+            std::memcpy(&u[0], ptr + 2 * g0, 2);
+            std::memcpy(&u[1], ptr + 2 * g1, 2);
+            std::memcpy(&u[2], ptr + 2 * g2, 2);
+            std::memcpy(&u[3], ptr + 2 * g3, 2);
+            return vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vld1_u16(u)), 16));
         };
+        float32x4_t acc_v = vdupq_n_f32(0.f);
         if (bits == 8) {
             const uint8x16_t sign_mask = vdupq_n_u8(0x80);
+            const float32x4_t v128 = vdupq_n_f32(128.f);
             for (int g = 0; g < groups; ++g) {
 #if defined(__clang__) || defined(__GNUC__)
                 if (g + 2 < groups) {
@@ -616,7 +726,7 @@ struct Matrix {
                 int8x16_t x1 = vld1q_s8(xg + 16);
                 int8x16_t x2 = vld1q_s8(xg + 32);
                 int8x16_t x3 = vld1q_s8(xg + 48);
-                // Issue all 4 row vdot chains before horizontal reductions (4x ILP, hides vaddvq latency).
+                // Issue all 4 row vdot chains before pairwise horizontal reduction (4x ILP).
                 const uint8_t* p0 = wp[0] + g * 64;
                 const uint8_t* p1 = wp[1] + g * 64;
                 const uint8_t* p2 = wp[2] + g * 64;
@@ -639,22 +749,28 @@ struct Matrix {
                 d1 = vdotq_s32(d1, vreinterpretq_s8_u8(veorq_u8(vld1q_u8(p1 + 48), sign_mask)), x3);
                 d2 = vdotq_s32(d2, vreinterpretq_s8_u8(veorq_u8(vld1q_u8(p2 + 48), sign_mask)), x3);
                 d3 = vdotq_s32(d3, vreinterpretq_s8_u8(veorq_u8(vld1q_u8(p3 + 48), sign_mask)), x3);
-                int32_t ds[4] = {vaddvq_s32(d0), vaddvq_s32(d1), vaddvq_s32(d2), vaddvq_s32(d3)};
-                float xs = qv.x_scale[g];
-                float sx = qv.sum_x[g];
+                int32x4_t d01 = vpaddq_s32(d0, d1);
+                int32x4_t d23 = vpaddq_s32(d2, d3);
+                int32x4_t d0123 = vpaddq_s32(d01, d23);
+                float32x4_t df = vcvtq_f32_s32(d0123);
+                float32x4_t va, vb;
                 if (bf16_sb) {
-                    for (int r = 0; r < 4; ++r) {
-                        float a = read_bf16(scale.p, gb[r] + g);
-                        float b = read_bf16(bias.p, gb[r] + g);
-                        acc[r] += a * xs * float(ds[r]) + (128.f * a + b) * sx;
-                    }
+                    va = load_4_bf16(scale.p, gb[0] + g, gb[1] + g, gb[2] + g, gb[3] + g);
+                    vb = load_4_bf16(bias.p, gb[0] + g, gb[1] + g, gb[2] + g, gb[3] + g);
                 } else {
-                    for (int r = 0; r < 4; ++r) {
-                        float a = scale.at(gb[r] + g);
-                        float b = bias.at(gb[r] + g);
-                        acc[r] += a * xs * float(ds[r]) + (128.f * a + b) * sx;
-                    }
+                    float af[4] = {
+                        scale.at(gb[0] + g), scale.at(gb[1] + g),
+                        scale.at(gb[2] + g), scale.at(gb[3] + g)
+                    };
+                    float bf[4] = {
+                        bias.at(gb[0] + g), bias.at(gb[1] + g),
+                        bias.at(gb[2] + g), bias.at(gb[3] + g)
+                    };
+                    va = vld1q_f32(af);
+                    vb = vld1q_f32(bf);
                 }
+                acc_v = vfmaq_f32(acc_v, vmulq_n_f32(va, qv.x_scale[g]), df);
+                acc_v = vfmaq_n_f32(acc_v, vfmaq_f32(vb, va, v128), qv.sum_x[g]);
             }
         } else {
             const uint8x16_t mask3 = vdupq_n_u8(3);
@@ -695,28 +811,34 @@ struct Matrix {
                 d1 = vdotq_s32(d1, vreinterpretq_s8_u8(vshrq_n_u8(r1, 6)), x3);
                 d2 = vdotq_s32(d2, vreinterpretq_s8_u8(vshrq_n_u8(r2, 6)), x3);
                 d3 = vdotq_s32(d3, vreinterpretq_s8_u8(vshrq_n_u8(r3, 6)), x3);
-                int32_t ds[4] = {vaddvq_s32(d0), vaddvq_s32(d1), vaddvq_s32(d2), vaddvq_s32(d3)};
-                float xs = qv.x_scale[g];
-                float sx = qv.sum_x[g];
+                int32x4_t d01 = vpaddq_s32(d0, d1);
+                int32x4_t d23 = vpaddq_s32(d2, d3);
+                int32x4_t d0123 = vpaddq_s32(d01, d23);
+                float32x4_t df = vcvtq_f32_s32(d0123);
+                float32x4_t va, vb;
                 if (bf16_sb) {
-                    for (int r = 0; r < 4; ++r) {
-                        float a = read_bf16(scale.p, gb[r] + g);
-                        float b = read_bf16(bias.p, gb[r] + g);
-                        acc[r] += a * xs * float(ds[r]) + b * sx;
-                    }
+                    va = load_4_bf16(scale.p, gb[0] + g, gb[1] + g, gb[2] + g, gb[3] + g);
+                    vb = load_4_bf16(bias.p, gb[0] + g, gb[1] + g, gb[2] + g, gb[3] + g);
                 } else {
-                    for (int r = 0; r < 4; ++r) {
-                        float a = scale.at(gb[r] + g);
-                        float b = bias.at(gb[r] + g);
-                        acc[r] += a * xs * float(ds[r]) + b * sx;
-                    }
+                    float af[4] = {
+                        scale.at(gb[0] + g), scale.at(gb[1] + g),
+                        scale.at(gb[2] + g), scale.at(gb[3] + g)
+                    };
+                    float bf[4] = {
+                        bias.at(gb[0] + g), bias.at(gb[1] + g),
+                        bias.at(gb[2] + g), bias.at(gb[3] + g)
+                    };
+                    va = vld1q_f32(af);
+                    vb = vld1q_f32(bf);
                 }
+                acc_v = vfmaq_f32(acc_v, vmulq_n_f32(va, qv.x_scale[g]), df);
+                acc_v = vfmaq_n_f32(acc_v, vb, qv.sum_x[g]);
             }
         }
+        vst1q_f32(out, acc_v);
 #else
-        for (int r = 0; r < 4; ++r) acc[r] = product_sdot(r0 + r, qv);
+        for (int r = 0; r < 4; ++r) out[r] = product_sdot(r0 + r, qv);
 #endif
-        for (int r = 0; r < 4; ++r) out[r] = acc[r];
     }
 
     // Exact matvec into caller-provided buffer (no allocations).
@@ -745,9 +867,30 @@ struct Matrix {
         run_sdot_prequant_into(qv, y, bank, pool);
     }
 
+    void run_sdot_range(const QuantizedVec& qv, float* y, size_t bank,
+                        int row_begin, int row_end) const {
+        check(bank < banks && bits != 0 && qv.cols == cols &&
+                  (bits != 2 || qv.has_q2), "sdot range shape");
+        if (row_begin < 0) row_begin = 0;
+        if (row_end > rows) row_end = rows;
+        if (row_begin >= row_end) return;
+        const size_t base = bank * size_t(rows);
+        int i = row_begin;
+        for (; i + 4 <= row_end; i += 4) {
+            float out4[4];
+            product_sdot_4rows(base + i, qv, out4);
+            y[i + 0] = out4[0];
+            y[i + 1] = out4[1];
+            y[i + 2] = out4[2];
+            y[i + 3] = out4[3];
+        }
+        for (; i < row_end; ++i) y[i] = product_sdot(base + i, qv);
+    }
+
     void run_sdot_prequant_into(const QuantizedVec& qv, float* y, size_t bank = 0,
                                 ThreadPool* pool = nullptr) const {
-        check(bank < banks && bits != 0 && qv.cols == cols, "sdot prequant shape");
+        check(bank < banks && bits != 0 && qv.cols == cols &&
+                  (bits != 2 || qv.has_q2), "sdot prequant shape");
         const size_t base = bank * size_t(rows);
         auto work = [&](int begin, int end) {
             int i = begin;
