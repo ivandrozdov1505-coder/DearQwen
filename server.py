@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from chat import Tokenizer, compact, parse_calls, prompt
 from engine import Engine, parse_model_spec
+from gguf_loader import find_gguf_file, parse_gguf_inkling_spec, read_gguf_header
 
 MODEL = 'dearqwen-qwen4'
 INKLING_MODEL = 'dearqwen-inkling2-mini'
@@ -575,19 +576,35 @@ def main():
         parser.error('--decode-tokens must be >= 1')
     if args.command == 'config':
         active = MODEL
-        cfg_path = args.dir / 'config.json'
-        if cfg_path.exists():
+        cfg_path = args.dir / 'config.json' if args.dir.is_dir() else None
+        if cfg_path is not None and cfg_path.exists():
             try:
                 spec = parse_model_spec(json.loads(cfg_path.read_text(encoding='utf-8')))
                 active = INKLING_MODEL if spec.get('family') == 'inkling2' else MODEL
             except Exception:
                 pass
+        else:
+            gp = find_gguf_file(args.dir)
+            if gp is not None:
+                try:
+                    _, gmeta, _, _ = read_gguf_header(gp, include_tokenizer=False, read_tensors=False)
+                    spec = parse_gguf_inkling_spec(gmeta)
+                    active = INKLING_MODEL if spec.get('family') == 'inkling2' else MODEL
+                except Exception:
+                    pass
         print(json.dumps(provider(args.host, args.port, args.ctx, model=active), indent=2))
         return
     if args.command == 'key':
         print(api_key())
         return
-    tokenizer = Tokenizer(args.dir / 'tokenizer.json')
+    tok_json = (args.dir / 'tokenizer.json') if args.dir.is_dir() else (args.dir.parent / 'tokenizer.json')
+    if tok_json.exists():
+        tokenizer = Tokenizer(tok_json)
+    else:
+        gp = find_gguf_file(args.dir)
+        if gp is None:
+            raise FileNotFoundError(f'missing tokenizer.json and no GGUF found in {args.dir}')
+        tokenizer = Tokenizer.from_gguf(gp)
     engine = Engine(args.dir, args.ctx, args.backend, args.threads,
                     vram_mb=args.vram_mb, retune=args.retune)
     try:

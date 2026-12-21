@@ -550,6 +550,8 @@ inline void quantize_input(const float* x, int cols, QuantizedVec& qv,
     }
 }
 
+#include "gguf_quants.hpp"
+
 // Borrowed immutable slices of memory-mapped SafeTensors. Keep mappings alive.
 // C-ABI layout MUST match engine.py.
 struct Array {
@@ -585,6 +587,12 @@ struct Matrix {
     size_t banks{};
 
     bool is_nvfp4() const { return bits == 4 && scale.type == 4; }
+    bool is_gguf() const { return is_gguf_bits(bits); }
+
+    size_t row_bytes() const {
+        if (is_gguf()) return gguf_row_bytes(bits, cols);
+        return size_t(cols) * size_t(bits) / 8;
+    }
 
     float nvfp4_global_scale(size_t bank) const {
         if (bias.p != nullptr && bank < bias.count) {
@@ -599,6 +607,11 @@ struct Matrix {
         size_t start = r * size_t(cols);
         if (!bits) {
             for (int j = 0; j < cols; ++j) y[j] = weights.at(start + j);
+            return;
+        }
+        if (is_gguf()) {
+            const size_t rb = gguf_row_bytes(bits, cols);
+            dq_gguf::unpack_row(bits, weights.p + r * rb, cols, y);
             return;
         }
         auto p = weights.p + start * size_t(bits) / 8;
@@ -654,6 +667,10 @@ struct Matrix {
             }
             for (int i = 0; i < cols; ++i) sum += weights.at(start + i) * x[i];
             return sum;
+        }
+        if (is_gguf()) {
+            const size_t rb = gguf_row_bytes(bits, cols);
+            return dq_gguf::dot_f32(bits, weights.p + r * rb, cols, x);
         }
         auto p = weights.p + start * size_t(bits) / 8;
         if (is_nvfp4()) {
@@ -754,6 +771,10 @@ struct Matrix {
     // Portable / SDOT quantized dot product for one row (Q2, Affine Q4, NVFP4, or Q8).
     // Uses int8 activations (QuantizedVec) and exact algebraic bias factoring.
     float product_sdot(size_t r, const QuantizedVec& qv) const {
+        if (is_gguf()) {
+            const size_t rb = gguf_row_bytes(bits, cols);
+            return dq_gguf::dot_sdot(bits, weights.p + r * rb, cols, qv);
+        }
         const int groups = cols / 64;
         const size_t start = r * size_t(cols);
         const size_t gbase = start / 64;
@@ -899,6 +920,11 @@ struct Matrix {
 
     // 4-row simultaneous SDOT kernel (reuses loaded xq vectors across 4 rows!).
     void product_sdot_4rows(size_t r0, const QuantizedVec& qv, float out[4]) const {
+        if (is_gguf()) {
+            const size_t rb = gguf_row_bytes(bits, cols);
+            dq_gguf::dot_4rows_sdot(bits, weights.p + r0 * rb, rb, cols, qv, out);
+            return;
+        }
 #if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
         const int groups = cols / 64;
         const size_t row_bytes = size_t(cols) * size_t(bits) / 8;
@@ -1195,14 +1221,14 @@ struct Matrix {
             run_into(x, y, bank, pool);
             return;
         }
-        quantize_input(x, cols, qv, bits == 2, bits == 4 && !is_nvfp4());
+        quantize_input(x, cols, qv, bits == 2 || bits == DQ_GGUF_Q2_0, bits == 4 && !is_nvfp4());
         run_sdot_prequant_into(qv, y, bank, pool);
     }
 
     void run_sdot_range(const QuantizedVec& qv, float* y, size_t bank,
                         int row_begin, int row_end) const {
         check(bank < banks && bits != 0 && qv.cols == cols &&
-                  (bits != 2 || qv.has_q2) &&
+                  ((bits != 2 && bits != DQ_GGUF_Q2_0) || qv.has_q2) &&
                   (bits != 4 || is_nvfp4() || qv.has_q4), "sdot range shape");
         if (row_begin < 0) row_begin = 0;
         if (row_end > rows) row_end = rows;
@@ -1223,7 +1249,7 @@ struct Matrix {
     void run_sdot_prequant_into(const QuantizedVec& qv, float* y, size_t bank = 0,
                                 ThreadPool* pool = nullptr) const {
         check(bank < banks && bits != 0 && qv.cols == cols &&
-                  (bits != 2 || qv.has_q2) &&
+                  ((bits != 2 && bits != DQ_GGUF_Q2_0) || qv.has_q2) &&
                   (bits != 4 || is_nvfp4() || qv.has_q4), "sdot prequant shape");
         const size_t base = bank * size_t(rows);
         auto work = [&](int begin, int end) {
@@ -1261,6 +1287,41 @@ struct Matrix {
         }
         const size_t base = bank * size_t(rows);
         if (fast_q && bits && (cpu_features().dotprod || cpu_features().i8mm)) {
+            if (is_gguf()) {
+                int be = 0, bb = 0;
+                if (gguf_block_info(bits, be, bb) && cols % 64 == 0 && cols % be == 0) {
+                    const bool need_q2 = (bits == DQ_GGUF_Q2_0);
+                    std::vector<QuantizedVec> qvs(batch);
+                    for (int t = 0; t < batch; ++t) {
+                        quantize_input(X + size_t(t) * cols, cols, qvs[t], need_q2, false);
+                    }
+                    const size_t rb = gguf_row_bytes(bits, cols);
+                    auto work = [&](int begin, int end) {
+                        int r = begin;
+                        for (; r + 4 <= end; r += 4) {
+                            const uint8_t* rp0 = weights.p + (base + size_t(r)) * rb;
+                            for (int t = 0; t < batch; ++t) {
+                                float out4[4];
+                                dq_gguf::dot_4rows_sdot(bits, rp0, rb, cols, qvs[t], out4);
+                                float* yt = Y + size_t(t) * rows + r;
+                                yt[0] = out4[0]; yt[1] = out4[1]; yt[2] = out4[2]; yt[3] = out4[3];
+                            }
+                        }
+                        for (; r < end; ++r) {
+                            const uint8_t* rp = weights.p + (base + size_t(r)) * rb;
+                            for (int t = 0; t < batch; ++t) {
+                                Y[size_t(t) * rows + r] = dq_gguf::dot_sdot(bits, rp, cols, qvs[t]);
+                            }
+                        }
+                    };
+                    if (pool && rows >= 32) {
+                        pool->parallel_for(rows, work, std::max(4, (rows / (pool->threads() * 4)) & ~3));
+                    } else {
+                        work(0, rows);
+                    }
+                    return;
+                }
+            }
             const bool nvfp4 = is_nvfp4();
             std::vector<QuantizedVec> qvs(batch);
             for (int t = 0; t < batch; ++t) {
@@ -1469,7 +1530,7 @@ inline void run_multi_sdot_prequant(const QuantizedVec& qv,
         const Matrix* mat = mats[m];
         check(mat != nullptr && outs[m] != nullptr && mat->bits != 0 &&
                   mat->banks == 1 && qv.cols == mat->cols &&
-                  (mat->bits != 2 || qv.has_q2) &&
+                  ((mat->bits != 2 && mat->bits != DQ_GGUF_Q2_0) || qv.has_q2) &&
                   (mat->bits != 4 || mat->is_nvfp4() || qv.has_q4),
               "run_multi_sdot_prequant shape");
         int chunks = (mat->rows + 3) / 4;

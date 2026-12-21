@@ -397,9 +397,15 @@ class Engine:
 
     def __init__(self, directory, ctx=4096, mode='auto', threads=0, *,
                  tiny=False, vram_mb=0, retune=False, tuning_path=None):
+        from gguf_loader import GGUFWeights, find_gguf_file
         directory = Path(directory)
-        config = json.loads((directory / 'config.json').read_text(encoding='utf-8'))
-        self.spec = parse_model_spec(config, tiny=tiny)
+        gguf_path = find_gguf_file(directory)
+        if gguf_path is not None:
+            self.weights = GGUFWeights(gguf_path)
+            self.spec = self.weights.spec
+        else:
+            config = json.loads((directory / 'config.json').read_text(encoding='utf-8'))
+            self.spec = parse_model_spec(config, tiny=tiny)
         self.family = self.spec.get('family', 'qwen4')
         if not 1 <= ctx <= 16384 or not 0 <= threads <= 16:
             raise ValueError('ctx 1..16384, threads 0..16')
@@ -407,7 +413,8 @@ class Engine:
         self.eos = self.spec['eos']
         if isinstance(self.eos, list):
             self.eos = self.eos[0]
-        self.weights = Weights(directory)
+        if gguf_path is None:
+            self.weights = Weights(directory)
         self.lib = native()
 
         if self.family == 'inkling2':
@@ -454,7 +461,12 @@ class Engine:
                 raise ValueError('missing or incomplete PLE table')
 
         if tuning_path is None:
-            tuning_path = '' if tiny else str(Path.home() / '.dearqwen' / 'tuning.json')
+            if tiny:
+                tuning_path = ''
+            elif self.family == 'inkling2':
+                tuning_path = str(Path.home() / '.dearqwen' / 'tuning_inkling2.json')
+            else:
+                tuning_path = str(Path.home() / '.dearqwen' / 'tuning.json')
         if hasattr(self.lib, 'sq_tune_ex'):
             self.check(self.lib.sq_tune_ex(
                 self.handle, threads, mode.encode(), int(vram_mb),

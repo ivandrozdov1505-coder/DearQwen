@@ -2762,7 +2762,13 @@ DQ_EXPORT int sq_add(Engine* e, const char* key, Matrix* m, int ple) {
         check(m->rows > 0 && m->cols > 0 && m->banks > 0, "invalid dimensions");
         size_t count = size_t(m->rows) * size_t(m->cols) * m->banks;
         if (m->bits) {
-            if (m->bits == 4 && m->scale.type == 4) {
+            if (m->is_gguf()) {
+                int be = 0, bb = 0;
+                check(gguf_block_info(m->bits, be, bb) && m->cols % be == 0 &&
+                          m->weights.type == 4 && m->weights.p != nullptr &&
+                          m->weights.count == size_t(m->rows) * m->banks * gguf_row_bytes(m->bits, m->cols),
+                      "invalid gguf packing");
+            } else if (m->bits == 4 && m->scale.type == 4) {
                 check(m->cols % 16 == 0 && m->weights.type == 3 &&
                           m->weights.count == count / 8 &&
                           m->scale.count == count / 16 &&

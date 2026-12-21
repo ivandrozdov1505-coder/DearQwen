@@ -49,6 +49,60 @@ class Tokenizer:
             split = next((t for t in pre.get('pretokenizers', []) if t.get('type') == 'Split'), None)
         self.split = regex.compile(split['pattern']['Regex']) if split else None
 
+    @classmethod
+    def from_gguf(cls, path):
+        """Construct a Tokenizer directly from GGUF tokenizer.ggml metadata."""
+        import regex
+        from gguf_loader import read_gguf_header
+        _, meta, _, _ = read_gguf_header(path, include_tokenizer=True, read_tensors=False)
+        tokens = meta.get('tokenizer.ggml.tokens')
+        if not tokens:
+            raise ValueError(f'GGUF lacks tokenizer.ggml.tokens: {path}')
+        merges = meta.get('tokenizer.ggml.merges') or []
+        token_types = meta.get('tokenizer.ggml.token_type') or [1] * len(tokens)
+        self = cls.__new__(cls)
+        self.vocab = {tok: i for i, tok in enumerate(tokens)}
+        self.ranks = {
+            tuple(m.split(' ', 1) if isinstance(m, str) else m): i
+            for i, m in enumerate(merges)
+        }
+        self.alphabet = byte_alphabet()
+        reverse = {v: k for k, v in self.alphabet.items()}
+        self.extra = {}
+        self.raw = {}
+        for i, tok in enumerate(tokens):
+            tt = token_types[i] if i < len(token_types) else 1
+            if tt in (3, 4):  # control / user-defined special tokens
+                self.extra[tok] = i
+                self.raw[i] = tok.encode('utf-8')
+            else:
+                try:
+                    self.raw[i] = bytes(reverse[ch] for ch in tok)
+                except KeyError:
+                    self.raw[i] = tok.encode('utf-8')
+        pre = str(meta.get('tokenizer.ggml.pre', '')).lower()
+        if '<|message_user|>' in self.extra or 'inkling2' in pre:
+            self.family = 'inkling2'
+            self.stop = {
+                self.extra[t] for t in ('<|content_model_end_sampling|>', '<|endoftext|>') if t in self.extra
+            }
+            eos_id = meta.get('tokenizer.ggml.eos_token_id')
+            if isinstance(eos_id, int):
+                self.stop.add(eos_id)
+        else:
+            self.family = 'qwen4'
+            self.stop = {self.extra[t] for t in ('<|im_end|>', '<|endoftext|>') if t in self.extra}
+        self._use_nfc = (self.family == 'qwen4')
+        self.special = (
+            re.compile('(' + '|'.join(map(re.escape, sorted(self.extra, key=len, reverse=True))) + ')')
+            if self.extra else None
+        )
+        # Standard GPT-2 / Inkling-2 byte-BPE pre-tokenizer regex.
+        self.split = regex.compile(
+            r"""'s|'t|'re|'ve|'m|'ll|'d|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"""
+        )
+        return self
+
     @lru_cache(maxsize=16384)
     def bpe(self, piece):
         if not piece:

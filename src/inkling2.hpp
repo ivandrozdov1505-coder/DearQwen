@@ -799,12 +799,19 @@ struct InklingEngine {
     }
 
     bool can_sdot(const Matrix& m) const {
-        return use_fast_sdot && m.bits != 0 && (m.cols % 64 == 0) && cpu_features().dotprod;
+        if (!use_fast_sdot || m.bits == 0 || (m.cols % 64 != 0) || !cpu_features().dotprod) {
+            return false;
+        }
+        if (m.is_gguf()) {
+            int be = 0, bb = 0;
+            return gguf_block_info(m.bits, be, bb) && (m.cols % be == 0);
+        }
+        return true;
     }
 
     bool qv_matches(const Matrix& m, const QuantizedVec& qv) const {
         if (!can_sdot(m) || qv.cols != m.cols) return false;
-        if (m.bits == 2 && !qv.has_q2) return false;
+        if ((m.bits == 2 || m.bits == DQ_GGUF_Q2_0) && !qv.has_q2) return false;
         if (m.bits == 4 && !m.is_nvfp4() && !qv.has_q4) return false;
         return true;
     }
@@ -892,14 +899,15 @@ struct InklingEngine {
 
         bool need_q2 = false, need_q4 = false;
         if (fused) {
-            need_q2 = (egu->bits == 2);
+            need_q2 = (egu->bits == 2 || egu->bits == DQ_GGUF_Q2_0);
             need_q4 = (egu->bits == 4 && !egu->is_nvfp4());
         } else {
-            need_q2 = (eg->bits == 2 || eu->bits == 2);
+            need_q2 = (eg->bits == 2 || eg->bits == DQ_GGUF_Q2_0 ||
+                       eu->bits == 2 || eu->bits == DQ_GGUF_Q2_0);
             need_q4 = (eg->bits == 4 && !eg->is_nvfp4()) || (eu->bits == 4 && !eu->is_nvfp4());
         }
         const bool pq_ok = (D % 64 == 0) && use_fast_sdot && cpu_features().dotprod &&
-                           ((fused && egu->bits != 0) || (!fused && eg->bits != 0 && eu->bits != 0));
+                           ((fused && can_sdot(*egu)) || (!fused && can_sdot(*eg) && can_sdot(*eu)));
         if (pq_ok) quantize_input(x, D, qv_a, need_q2, need_q4);
 
         auto run_one = [&](int k_i, V& tl_g, V& tl_u, V& tl_gu, QuantizedVec& tl_qv_down) {
@@ -1037,7 +1045,7 @@ struct InklingEngine {
             for (int j = 0; j < nm; ++j) {
                 if (can_sdot(*ms[j])) {
                     any_sdot = true;
-                    if (ms[j]->bits == 2) nq2 = true;
+                    if (ms[j]->bits == 2 || ms[j]->bits == DQ_GGUF_Q2_0) nq2 = true;
                     if (ms[j]->bits == 4 && !ms[j]->is_nvfp4()) nq4 = true;
                 }
             }
@@ -1166,7 +1174,8 @@ struct InklingEngine {
     void compute_lm_head_and_sample_logits(const float* h) {
         const auto& lm = get("lm_head");
         if (can_sdot(lm)) {
-            quantize_input(h, cfg.D, qv_a, lm.bits == 2, lm.bits == 4 && !lm.is_nvfp4());
+            quantize_input(h, cfg.D, qv_a, lm.bits == 2 || lm.bits == DQ_GGUF_Q2_0,
+                           lm.bits == 4 && !lm.is_nvfp4());
             auto work = [&](int rb, int re) {
                 lm.run_sdot_range(qv_a, s_logits.data(), 0, rb, re);
             };
